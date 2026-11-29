@@ -487,9 +487,14 @@ SimuTME saves a separate filtered `.h5ad`; the primary accepted dataset
 remains unchanged. Before export, each filtered sample is renormalized over
 the passing genes to 1,000,000 and transformed to `log2(TPM + 1)`.
 When PCA comparison is enabled, SimuTME also writes a second PCA figure using
-the filtered dataset and G2 with the matching TCGA reference. It fits this
-PCA separately from the existing pre-filter figure, so PC coordinates are
-not directly comparable between the two plots.
+the filtered dataset and G2 with the full TCGA comparison reference. When
+`filtering_ref_types` selects cancer types, the plot distinguishes the
+selected cohort from other TCGA samples. Multiple selected types share one
+group. When no types are selected, all TCGA samples share one group. This
+changes only the diagnostic PCA; gene-quantile filtering still uses the
+resolved filtering reference. SimuTME fits the PCA separately from the
+pre-filter figure, so coordinates aren't directly comparable between plots.
+Existing completed datasets retain their saved plots and aren't refitted.
 
 To recompute the post-GEP gene filter without regenerating Mixed profiles:
 
@@ -702,8 +707,8 @@ Typical files include:
 - `pca_by_sample_count/` contains per-count PCA models, coordinates,
   metadata, figures, and PC1 loadings when counts are configured or automatic
   IncrementalPCA is selected
-- `post_gep_quantile_pca_by_sample_count/` contains separate batched PCA
-  artifacts for the post-GEP gene-quantile dataset
+- `post_gep_quantile_all_tcga_pca_by_sample_count/` contains separate batched
+  PCA artifacts for the post-GEP gene-quantile dataset and full TCGA reference
 - `full_gene_corr_with_cell_fraction.csv` for reusable, unfiltered correlations
 - `mixed_dataset_summary.json`
 

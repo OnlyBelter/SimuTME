@@ -327,6 +327,12 @@ to 1,000,000 and transformed to `log2(TPM + 1)`. This is distinct from
 `gep_gene_quantile_range`, which checks profiles against per-gene ranges on
 the fixed list G.
 
+When comparison PCA is enabled, the post-quantile figure fits the filtered
+Mixed samples and the full TCGA comparison reference. It distinguishes samples
+from the selected `filtering_ref_types` from other TCGA samples; this doesn't
+change the reference used for gene filtering. Explicit `n_sample_for_pca`
+settings still select the simulated samples used for the comparison.
+
 To change this range for an existing accepted Mixed dataset, remove only the
 post-filter H5AD identified by `filtered_bulk_gep_file` in its summary and
 rerun with the updated range and the same output name and postfix. SimuTME

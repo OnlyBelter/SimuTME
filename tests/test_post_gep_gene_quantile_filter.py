@@ -376,10 +376,129 @@ def test_large_post_quantile_pca_uses_incremental_batches(tmp_path, monkeypatch)
     assert run["sample_count"] == 4
     assert len(coordinates) == 4 + len(space.reference_log)
     assert Path(run["pca_model_file"]).parent.name == (
-        "post_gep_quantile_pca_by_sample_count"
+        "post_gep_quantile_all_tcga_pca_by_sample_count"
     )
     assert Path(run["pca_plot_file"]).is_file()
     assert outputs["post_gep_quantile_pca_model_file"] == run["pca_model_file"]
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+@pytest.mark.parametrize(
+    "selected_types,selected_ids",
+    [(None, []), (["HNSC"], ["tcga_1"]), (["HNSC", "LGG"], ["tcga_1", "tcga_2"])],
+)
+def test_post_quantile_pca_fits_full_reference_and_highlights_selected_cohort(
+        tmp_path, monkeypatch, incremental, selected_types, selected_ids):
+    space = _make_filtering_space(tmp_path)
+    if selected_types:
+        space.reference_log = space.reference_log.loc[selected_ids].copy()
+    space.gep.filtering_ref_types = selected_types
+    selected_reference = space.reference_log.copy()
+    filtered_file = tmp_path / "post_quantile.h5ad"
+    ad.AnnData(
+        X=np.log2(np.array([
+            [100_000.0, 200_000.0, 700_000.0],
+            [200_000.0, 200_000.0, 600_000.0],
+            [300_000.0, 300_000.0, 400_000.0],
+            [400_000.0, 200_000.0, 400_000.0],
+        ], dtype=np.float32) + 1),
+        obs=pd.DataFrame(index=[f"filtered_{index}" for index in range(4)]),
+        var=pd.DataFrame(index=GENES),
+    ).write_h5ad(filtered_file)
+    gene_params = _make_gene_params(
+        plot_pca=True,
+        n_sample_for_pca=(2,) if incremental else None,
+        pca_sample_seed=7,
+        incremental_pca_batch_size=4,
+    )
+    plotted = []
+
+    def record_plot(data, result_fp, color_code, **kwargs):
+        plotted.append(pd.Series(color_code, index=data.index))
+        Path(result_fp.replace(".png", "_PC0_PC1.png")).touch()
+
+    monkeypatch.setattr(workflow, "plot_pca", record_plot)
+    old_dir = space.result_dir / "post_gep_quantile_pca_by_sample_count"
+    old_dir.mkdir()
+    old_model = old_dir / "comparison_pca_2_n2.joblib"
+    old_model.write_bytes(b"old PCA model")
+    old_standard_model = space.result_dir / "comparison_pca_2_post_gep_quantile_range.joblib"
+    old_standard_model.write_bytes(b"old standard PCA model")
+
+    outputs = workflow._plot_post_gep_gene_quantile_pca(
+        "Target", filtered_file, GENES, gene_params, space, "filtered-identity",
+    )
+
+    model_path = Path(outputs["post_gep_quantile_pca_model_file"])
+    data_path = Path(outputs["post_gep_quantile_pca_data_file"])
+    model = workflow.load(model_path)
+    coordinates = pd.read_csv(data_path, index_col=0)
+    n_simulated = 2 if incremental else 4
+    assert len(coordinates) == n_simulated + 3
+    assert set(coordinates.index[-3:]) == {"tcga_1", "tcga_2", "tcga_3"}
+    assert (model.n_samples_seen_ if incremental else model.n_samples_) == n_simulated + 3
+    assert set(plotted[-1].loc[coordinates.index[:n_simulated]]) == {"Target"}
+    for sample in ("tcga_1", "tcga_2", "tcga_3"):
+        expected = (
+            f"TCGA selected ({', '.join(selected_types)})"
+            if sample in selected_ids else "TCGA other" if selected_types else "TCGA"
+        )
+        assert plotted[-1].loc[sample] == expected
+    if selected_types:
+        assert plotted[-1].index[-len(selected_ids):].tolist() == selected_ids
+    pd.testing.assert_frame_equal(space.reference_log, selected_reference)
+    assert old_model.read_bytes() == b"old PCA model"
+    assert old_standard_model.read_bytes() == b"old standard PCA model"
+    assert model_path != old_model and model_path != old_standard_model
+
+    workflow._plot_post_gep_gene_quantile_pca(
+        "Target", filtered_file, GENES, gene_params, space, "filtered-identity",
+    )
+    assert old_model.read_bytes() == b"old PCA model"
+    assert old_standard_model.read_bytes() == b"old standard PCA model"
+
+
+def test_post_quantile_pca_rejects_missing_selected_reference_ids(tmp_path, monkeypatch):
+    space = _make_filtering_space(tmp_path)
+    space.gep.filtering_ref_types = ["HNSC"]
+    space.reference_log.index = ["tcga_1", "tcga_2", "missing"]
+    filtered_file = tmp_path / "post_quantile.h5ad"
+    _write_primary_h5ad(filtered_file, np.full((3, 3), 100_000.0))
+
+    with pytest.raises(ValueError, match="missing samples from the resolved"):
+        workflow._plot_post_gep_gene_quantile_pca(
+            "Target", filtered_file, GENES, _make_gene_params(plot_pca=True),
+            space, "filtered-identity",
+        )
+
+
+def test_post_quantile_pca_renders_selected_tcga_legend(tmp_path):
+    import matplotlib.pyplot as plt
+
+    space = _make_filtering_space(tmp_path)
+    space.gep.filtering_ref_types = ["HNSC"]
+    space.reference_log = space.reference_log.loc[["tcga_1"]].copy()
+    filtered_file = tmp_path / "post_quantile.h5ad"
+    _write_primary_h5ad(
+        filtered_file,
+        np.array([
+            [200_000.0, 400_000.0, 400_000.0],
+            [200_000.0, 300_000.0, 500_000.0],
+            [300_000.0, 500_000.0, 200_000.0],
+        ]),
+    )
+
+    outputs = workflow._plot_post_gep_gene_quantile_pca(
+        "Target", filtered_file, GENES, _make_gene_params(plot_pca=True),
+        space, "filtered-identity",
+    )
+
+    assert Path(outputs["post_gep_quantile_pca_plot_file"]).is_file()
+    legend = plt.gcf().axes[0].get_legend()
+    assert {item.get_text() for item in legend.get_texts()} == {
+        "Target", "TCGA other", "TCGA selected (HNSC)",
+    }
+    plt.close(plt.gcf())
 
 
 def test_high_corr_mode_does_not_create_post_quantile_pca_artifacts(tmp_path):

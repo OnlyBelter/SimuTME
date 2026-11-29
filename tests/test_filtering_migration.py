@@ -135,6 +135,59 @@ def test_completed_mixed_summary_requires_matching_identity_and_outputs(tmp_path
     ) is None
 
 
+def test_completed_post_quantile_summary_reuses_legacy_pca_outputs(tmp_path: Path):
+    dataset_name = "Mixed_Test"
+    generated_file = tmp_path / "generated.h5ad"
+    fraction_file = tmp_path / "cell_fractions.csv"
+    result_dir = tmp_path / dataset_name
+    result_dir.mkdir()
+    filtering_type = "high_corr_gene_and_quantile_range"
+    filtered_file = workflow_module._build_filtered_h5ad_path(
+        generated_file, filtering_type, None
+    )
+    pre_plot = result_dir / "pre_filter.png"
+    legacy_plot = result_dir / "legacy_selected_tcga.png"
+    for path in (generated_file, fraction_file, filtered_file, pre_plot, legacy_plot):
+        path.touch()
+
+    filtering_identity = {"generation": {"seed": 42}}
+    summary = {
+        "dataset_type": "Mixed",
+        "generated_bulk_gep_file": str(generated_file),
+        "generated_cell_fraction_file": str(fraction_file),
+        "generated_n_samples": 2,
+        "filtering_cache_identity": workflow_module.identity_hash(filtering_identity),
+        "gene_filtering_enabled": True,
+        "gene_filtering_type": filtering_type,
+        "filtered_bulk_gep_file": str(filtered_file),
+        "post_gep_gene_quantile_filter": {"quantile_range": [0.05, 0.5, 0.95]},
+        "pca_plot_file": str(pre_plot),
+        "post_gep_quantile_pca_plot_file": str(legacy_plot),
+    }
+    (result_dir / "mixed_dataset_summary.json").write_text(
+        json.dumps(summary), encoding="utf-8"
+    )
+    filtering_space = SimpleNamespace(identity=filtering_identity)
+    gene_filtering = SimpleNamespace(
+        enabled=True, filtering_type=filtering_type, plot_pca=True,
+        quantile_range=[0.05, 0.5, 0.95], filtered_dataset_postfix=None,
+    )
+
+    cached = workflow_module._load_completed_mixed_summary(
+        dataset_name=dataset_name,
+        generated_bulk_gep_fp=generated_file,
+        generated_cell_fraction_fp=fraction_file,
+        filtering_space=filtering_space,
+        n_samples=2,
+        gene_filtering=gene_filtering,
+        n_base_values=None,
+    )
+
+    assert cached == summary
+    assert legacy_plot.exists()
+    assert not (result_dir / "post_gep_quantile_all_tcga_pca_by_sample_count").exists()
+
+
 def test_gep_distance_plot_reuses_existing_plot_pair(tmp_path: Path):
     result_dir = tmp_path / "Mixed_Test"
     result_dir.mkdir()

@@ -2626,23 +2626,27 @@ def _post_gep_rebuild_artifacts(
         result_dir / "gene_list_post_gep_quantile_range.csv",
     ]
     standard_model = re.compile(
-        r"comparison_pca_\d+_post_gep_quantile_range"
+        r"comparison_pca_\d+_post_gep_quantile_range(?:_all_tcga)?"
         r"(?:\.joblib|\.csv|\.metadata\.json|_gene_loadings_sorted_PC1\.csv)"
     )
     standard_plot = re.compile(
         re.escape(f"{dataset_name}_PCA_with_TCGA_{filtering_space.workflow_version}"
                   "_post_gep_quantile_range")
-        + r"_PC\d+_PC\d+\.png"
+        + r"(?:_all_tcga)?_PC\d+_PC\d+\.png"
     )
     if result_dir.exists():
         artifacts.extend(
             path for path in result_dir.iterdir()
             if standard_model.fullmatch(path.name) or standard_plot.fullmatch(path.name)
         )
-    sampled_dir = result_dir / "post_gep_quantile_pca_by_sample_count"
-    if sampled_dir.is_symlink():
-        raise ValueError(f"Post-GEP PCA directory must not be a symlink: {sampled_dir}")
-    if sampled_dir.is_dir():
+    for sampled_dir in (
+        result_dir / "post_gep_quantile_pca_by_sample_count",
+        result_dir / "post_gep_quantile_all_tcga_pca_by_sample_count",
+    ):
+        if sampled_dir.is_symlink():
+            raise ValueError(f"Post-GEP PCA directory must not be a symlink: {sampled_dir}")
+        if not sampled_dir.is_dir():
+            continue
         sampled_model = re.compile(
             r"comparison_pca_\d+_n\d+"
             r"(?:\.joblib|\.csv|\.metadata\.json|_gene_loadings_sorted_PC1\.csv)"
@@ -2978,13 +2982,26 @@ def _plot_post_gep_gene_quantile_pca(
 
     full_reference_log = _load_full_comparison_reference_log(filtering_space, genes)
     resolved_reference_ids = filtering_space.reference_log.index
+    if not full_reference_log.index.is_unique:
+        raise ValueError("TCGA comparison reference contains duplicate sample IDs.")
     missing_reference_ids = resolved_reference_ids.difference(full_reference_log.index)
     if len(missing_reference_ids):
         raise ValueError(
             "TCGA comparison reference is missing samples from the resolved "
             f"filtering cohort: {missing_reference_ids[:5].tolist()}."
         )
-    reference_log = full_reference_log.loc[resolved_reference_ids]
+    reference_log = full_reference_log
+    selected_types = (
+        getattr(filtering_space.gep, "filtering_ref_types", None)
+        if filtering_space.gep.enabled else None
+    )
+    if selected_types:
+        selected_label = f"TCGA selected ({', '.join(selected_types)})"
+        reference_colors = np.where(
+            reference_log.index.isin(resolved_reference_ids), selected_label, "TCGA other"
+        )
+    else:
+        reference_colors = np.full(len(reference_log), "TCGA")
     n_components = int(gene_params.pca_n_components)
     if len(genes) < n_components:
         raise ValueError(
@@ -3010,7 +3027,8 @@ def _plot_post_gep_gene_quantile_pca(
             gene_params,
             simulated_is_normalized_log=True,
             sample_counts=sample_counts,
-            artifact_subdir="post_gep_quantile_pca_by_sample_count",
+            artifact_subdir="post_gep_quantile_all_tcga_pca_by_sample_count",
+            reference_color_code=reference_colors,
         )
         result: Dict[str, Any] = {
             "post_gep_quantile_pca_runs": pca_runs,
@@ -3030,10 +3048,10 @@ def _plot_post_gep_gene_quantile_pca(
         raise ValueError("Post-GEP PCA input contains non-finite expression values.")
 
     result_dir = filtering_space.result_dir
-    model = result_dir / f"comparison_pca_{n_components}_post_gep_quantile_range.joblib"
-    coordinates = result_dir / f"comparison_pca_{n_components}_post_gep_quantile_range.csv"
+    model = result_dir / f"comparison_pca_{n_components}_post_gep_quantile_range_all_tcga.joblib"
+    coordinates = result_dir / f"comparison_pca_{n_components}_post_gep_quantile_range_all_tcga.csv"
     metadata_path = model.with_suffix(".metadata.json")
-    postfix = f"{filtering_space.workflow_version}_post_gep_quantile_range"
+    postfix = f"{filtering_space.workflow_version}_post_gep_quantile_range_all_tcga"
     figure = result_dir / f"{dataset_name}_PCA_with_TCGA_{postfix}_PC0_PC1.png"
 
     reference_hash = identity_hash(
@@ -3044,7 +3062,7 @@ def _plot_post_gep_gene_quantile_pca(
     )
     filtered_stat = filtered_file.stat()
     pca_identity = {
-        "model_scope": "post-gep-quantile-joint-reference-and-mixed",
+        "model_scope": "post-gep-quantile-full-reference-and-mixed",
         "filtering_identity": filtering_space.identity,
         "filtered_gene_quantile_identity": filtered_identity_hash,
         "filtered_bulk_file": str(filtered_file.resolve()),
@@ -3054,6 +3072,7 @@ def _plot_post_gep_gene_quantile_pca(
         "ordered_genes": genes,
         "gene_list_hash": identity_hash(genes),
         "reference_hash": reference_hash,
+        "reference_color_hash": identity_hash(reference_colors.tolist()),
         "comparison_components": n_components,
         "normalization_version": "subset-row-sum-1e6-log2p1-v1",
     }
@@ -3090,6 +3109,7 @@ def _plot_post_gep_gene_quantile_pca(
         figsize=gene_params.pca_figsize,
         if_plot_pca=True,
         normalized_log_inputs=True,
+        reference_color_code=reference_colors,
     )
     if not all(path.is_file() for path in (model, coordinates, figure)):
         raise RuntimeError(
@@ -3109,6 +3129,21 @@ def _nested_pca_sample_indices(
 ) -> Dict[int, np.ndarray]:
     permutation = np.random.default_rng(seed).permutation(n_samples)
     return {count: np.sort(permutation[:count]) for count in sample_counts}
+
+
+def _comparison_plot_inputs(coordinates, n_simulated, dataset_name, reference_color_code):
+    if reference_color_code is None:
+        labels = [dataset_name] * n_simulated + ["TCGA"] * (len(coordinates) - n_simulated)
+        return coordinates.copy(), np.asarray(labels)
+    reference_colors = np.asarray(reference_color_code)
+    if reference_colors.ndim != 1 or len(reference_colors) != len(coordinates) - n_simulated:
+        raise ValueError("PCA reference plot labels must match the reference sample count.")
+    labels = np.asarray([dataset_name] * n_simulated + reference_colors.tolist())
+    # Draw the selected cohort last so it remains visible over other TCGA points.
+    selected = np.flatnonzero(np.char.startswith(reference_colors.astype(str), "TCGA selected ("))
+    others = np.flatnonzero(~np.char.startswith(reference_colors.astype(str), "TCGA selected ("))
+    order = np.concatenate((np.arange(n_simulated), n_simulated + others, n_simulated + selected))
+    return coordinates.iloc[order].copy(), labels[order]
 
 
 def _pca_batch_slices(n_rows: int, batch_size: int, min_batch_size: int) -> List[Tuple[int, int]]:
@@ -3213,6 +3248,7 @@ def _run_sample_count_pca(
     simulated_is_normalized_log: bool,
     sample_counts: Tuple[int, ...] | None = None,
     artifact_subdir: str = "pca_by_sample_count",
+    reference_color_code: np.ndarray | None = None,
 ) -> List[Dict[str, str | int]]:
     import anndata as ad
     from sklearn.decomposition import IncrementalPCA
@@ -3290,6 +3326,10 @@ def _run_sample_count_pca(
                 "incremental_pca_batch_size": gene_params.incremental_pca_batch_size,
                 "comparison_components": gene_params.pca_n_components,
             }
+            if reference_color_code is not None:
+                identity["reference_color_hash"] = identity_hash(
+                    np.asarray(reference_color_code).tolist()
+                )
             if any(path.exists() for path in (model_path, coordinates_path, metadata_path)):
                 validate_metadata(metadata_path, identity)
                 if not model_path.is_file() or not coordinates_path.is_file():
@@ -3356,8 +3396,11 @@ def _run_sample_count_pca(
                 dump(pca, model_path)
 
             loading_paths = _export_pca_gene_loadings(pca, genes, model_path)
+            plot_data, color_code = _comparison_plot_inputs(
+                coordinates, sample_count, dataset_name, reference_color_code
+            )
             plot_pca(
-                data=coordinates.copy(),
+                data=plot_data,
                 figsize=gene_params.pca_figsize,
                 result_fp=str(
                     pca_dir / (
@@ -3365,9 +3408,7 @@ def _run_sample_count_pca(
                         f"{FixedGeneFilter.workflow_version}_n{sample_count}.png"
                     )
                 ),
-                color_code=np.array(
-                    [dataset_name] * sample_count + ["TCGA"] * len(reference_log)
-                ),
+                color_code=color_code,
                 explained_variance_ratio=pca.explained_variance_ratio_,
             )
             if not figure_path.is_file():
@@ -4604,7 +4645,8 @@ def filtering_by_gene_list_and_pca_plot(bulk_exp: pd.DataFrame, tcga_exp: pd.Dat
                                         n_components=5, pca_model_name_postfix='', bulk_exp_type='log_space',
                                         tcga_exp_type='TPM', pca_model_file_path=None, pca_data_file_path=None,
                                         h5ad_file_path=None, cell_frac_file: pd.DataFrame = None, figsize=(5, 5),
-                                        if_plot_pca: bool = False, normalized_log_inputs: bool = False):
+                                        if_plot_pca: bool = False, normalized_log_inputs: bool = False,
+                                        reference_color_code: np.ndarray | None = None):
     """
     Applying gene-level filtering based on a specific gene list to simulated bulk GEPs.
     After filtering, the bulk GEPs are rescaled to log2(TPM+1).
@@ -4625,6 +4667,7 @@ def filtering_by_gene_list_and_pca_plot(bulk_exp: pd.DataFrame, tcga_exp: pd.Dat
     :param cell_frac_file: pd.DataFrame, Cell proportion matrix used to generate simulated bulk GEPs. Required if h5ad_file_path is specified.
     :param figsize: tuple, Size of the figure for PCA plotting (width, height).
     :param if_plot_pca: boolean, if True plot PCA components using both simulated bulk GEPs and TCGA samples.
+    :param reference_color_code: optional plot labels for TCGA samples in reference order.
     :return: None
     """
     if normalized_log_inputs:
@@ -4682,10 +4725,10 @@ def filtering_by_gene_list_and_pca_plot(bulk_exp: pd.DataFrame, tcga_exp: pd.Dat
             _export_pca_gene_loadings(pca_model, gene_list, pca_model_file_path)
         # plot
         title = f'{simu_dataset_name}_PCA_with_TCGA_{pca_model_name_postfix}'
-        color_code = np.array([simu_dataset_name] * bulk_exp.shape[0] + ['TCGA'] * tcga_exp.shape[0])
-        # cumsum = np.cumsum(pca_model.explained_variance_ratio_)
-        # pca_df['class'] = color_code
-        plot_pca(data=pca_df, figsize=figsize,
+        plot_data, color_code = _comparison_plot_inputs(
+            pca_df, bulk_exp.shape[0], simu_dataset_name, reference_color_code
+        )
+        plot_pca(data=plot_data, figsize=figsize,
                  result_fp=os.path.join(result_dir, title + '.png'),
                  color_code=color_code, explained_variance_ratio=pca_model.explained_variance_ratio_)
 
