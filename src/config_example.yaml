@@ -111,8 +111,10 @@ parameters:
   gene_filtering_pca_n_components: 2  # Optional PCA component count for comparison plots; must be >= 2 when plotting is enabled
   gene_filtering_pca_figsize: [5, 5]  # Optional figure size for comparison plots
   n_sample_for_pca: null  # Optional simulated sample count(s) for comparison PCA; null uses all samples
-  pca_sample_seed: 42  # Optional seed for reproducible, nested PCA sample subsets
-  incremental_pca_batch_size: 5000  # Optional IncrementalPCA batch size for sample-count comparisons
+  pca_sample_seed: 42  # Seed for nested sample subsets and randomized comparison PCA
+  incremental_pca_batch_size: 5000  # Row batch size for streamed comparison PCA
+  comparison_pca_solver: "auto"  # auto uses randomized PCA above 50,000 simulated samples; incremental preserves the previous method
+  comparison_pca_threads: 4  # Native numerical threads during comparison PCA postprocessing
   n_base: 30
   n_base_seed: 42  # Seed for reproducible per-profile n_base draws
   sorted_bulk_cell_type_col: "Tumor_model_annot"  # Optional: cell-type column in sorted_bulk_annot_file_path

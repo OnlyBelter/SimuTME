@@ -330,7 +330,7 @@ def test_combined_mode_adds_separate_post_quantile_pca_figure(tmp_path, monkeypa
     assert summary["post_gep_quantile_pca_model_file"] == str(post_model)
 
 
-def test_large_post_quantile_pca_uses_incremental_batches(tmp_path, monkeypatch):
+def test_large_post_quantile_pca_uses_randomized_batches(tmp_path, monkeypatch):
     space = _make_filtering_space(tmp_path)
     filtered_file = tmp_path / "post_quantile.h5ad"
     expression = np.array(
@@ -378,10 +378,24 @@ def test_large_post_quantile_pca_uses_incremental_batches(tmp_path, monkeypatch)
     assert run["sample_count"] == 4
     assert len(coordinates) == 4 + len(space.reference_log)
     assert Path(run["pca_model_file"]).parent.name == (
-        "post_gep_quantile_all_tcga_pca_by_sample_count"
+        "post_gep_quantile_all_tcga_pca_by_sample_count_randomized"
     )
     assert Path(run["pca_plot_file"]).is_file()
     assert outputs["post_gep_quantile_pca_model_file"] == run["pca_model_file"]
+
+
+def test_post_quantile_rebuild_finds_randomized_pca_artifacts(tmp_path):
+    space = _make_filtering_space(tmp_path)
+    randomized_dir = space.result_dir / "post_gep_quantile_all_tcga_pca_by_sample_count_randomized"
+    randomized_dir.mkdir()
+    model = randomized_dir / "comparison_pca_2_n4.joblib"
+    model.write_bytes(b"old randomized model")
+
+    artifacts = workflow._post_gep_rebuild_artifacts(
+        "Target", tmp_path / "filtered.h5ad", space
+    )
+
+    assert model.absolute() in artifacts
 
 
 @pytest.mark.parametrize("incremental", [False, True])

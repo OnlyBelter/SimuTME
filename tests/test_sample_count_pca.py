@@ -68,10 +68,50 @@ def test_gene_filter_resolver_validates_configured_sample_counts(workflow_case):
     ).n_sample_for_pca is None
 
 
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("comparison_pca_solver", "full"),
+        ("comparison_pca_threads", 0),
+        ("comparison_pca_threads", True),
+        ("comparison_pca_threads", 1.5),
+    ],
+)
+def test_comparison_pca_settings_reject_invalid_values(workflow_case, key, value):
+    config, params, _, _ = workflow_case
+    params[key] = value
+    with pytest.raises(ValueError, match=key):
+        workflow._resolve_gene_filtering_params("target", params, config)
+
+
+def test_comparison_pca_settings_resolve_dataset_overrides(workflow_case):
+    config, params, _, _ = workflow_case
+    config.comparison_pca_solver = "incremental"
+    config.comparison_pca_threads = 6
+    assert workflow._resolve_gene_filtering_params("target", params, config).comparison_pca_threads == 6
+    params.update(comparison_pca_solver="randomized", comparison_pca_threads=2)
+    resolved = workflow._resolve_gene_filtering_params("target", params, config)
+    assert resolved.comparison_pca_solver == "randomized"
+    assert resolved.comparison_pca_threads == 2
+
+
+def test_large_automatic_pca_rejects_batch_smaller_than_components(workflow_case):
+    config, params, _, _ = workflow_case
+    params.update(
+        n_samples=50_001,
+        plot_pca_for_comparison=True,
+        incremental_pca_batch_size=3,
+    )
+    with pytest.raises(ValueError, match="at least twice"):
+        workflow._resolve_gene_filtering_params("target", params, config)
+
+
 def test_effective_pca_sample_counts_switches_above_threshold():
     assert workflow._effective_pca_sample_counts(50_000, None) is None
     assert workflow._effective_pca_sample_counts(50_001, None) == (50_001,)
     assert workflow._effective_pca_sample_counts(80_000, (10_000,)) == (10_000,)
+    assert workflow._effective_pca_sample_counts(5, None, "randomized") == (5,)
+    assert workflow._effective_pca_sample_counts(5, None, "incremental") == (5,)
 
 
 def test_pca_sample_indices_are_reproducible_and_nested():
@@ -92,6 +132,8 @@ def test_pca_batch_slices_respect_size_and_minimum_batch():
         assert sum(sizes) == n_rows
         assert min(sizes) >= 2
         assert max(sizes) <= 8
+    with pytest.raises(ValueError, match="batch size"):
+        workflow._pca_batch_slices(10, batch_size=1, min_batch_size=2)
 
 
 def test_sample_count_pca_streams_rows_and_saves_separate_artifacts(

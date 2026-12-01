@@ -148,6 +148,8 @@ timings.
 - `n_sample_for_pca`
 - `pca_sample_seed`
 - `incremental_pca_batch_size`
+- `comparison_pca_solver`
+- `comparison_pca_threads`
 - `dirichlet_alpha` for `sampling_method_prop: "dirichlet"`
 - `pred_cell_prop_file_path` as an optional dataset-level override of
   `paths.pred_cell_prop_file_path`
@@ -680,15 +682,19 @@ figures when the dataset contains at least 200,000 simulated samples. Every
 comparison also includes all samples from the TCGA reference. SimuTME checks
 the counts against both configured `n_samples` and the generated dataset.
 The subsets are reproducible and nested, controlled by `pca_sample_seed`.
-Explicit sample counts use batched IncrementalPCA.
+With `comparison_pca_solver: "auto"`, explicit sample counts above 50,000 use
+streamed randomized PCA, and smaller counts use IncrementalPCA.
 
 When `n_sample_for_pca` is `null`, SimuTME uses the actual generated sample
 count to choose the PCA method. Datasets with more than 50,000 samples use
-IncrementalPCA across all simulated samples; datasets with 50,000 samples or
-fewer retain full PCA. `incremental_pca_batch_size` controls the batch size
-for both explicit and automatic IncrementalPCA and must be at least twice the
-number of requested PCA components. IncrementalPCA processes expression
-batches without materializing the full simulated matrix.
+streamed randomized PCA across all simulated samples; datasets with 50,000
+samples or fewer retain full PCA. The randomized solver approximates the
+leading components and can produce different coordinates from IncrementalPCA.
+Set `comparison_pca_solver: "incremental"` to use the previous batched
+method, or `"randomized"` to use streamed randomized PCA for any sample count.
+`incremental_pca_batch_size` controls row batches for both streamed solvers.
+`comparison_pca_threads` defaults to `4` and limits numerical threads during
+comparison postprocessing, not during generation or GEP filtering.
 
 These artifacts are written under the dataset-local directory:
 
@@ -705,10 +711,12 @@ Typical files include:
 - `comparison_pca_<n_components>_gene_loadings_sorted_PC1.csv`
 - `<dataset_name>_PCA_with_TCGA_correlation-first-v1_PC0_PC1.png`
 - `pca_by_sample_count/` contains per-count PCA models, coordinates,
-  metadata, figures, and PC1 loadings when counts are configured or automatic
-  IncrementalPCA is selected
+  metadata, figures, and PC1 loadings for IncrementalPCA
+- `pca_by_sample_count_randomized/` contains the corresponding streamed
+  randomized PCA artifacts without replacing incremental artifacts
 - `post_gep_quantile_all_tcga_pca_by_sample_count/` contains separate batched
-  PCA artifacts for the post-GEP gene-quantile dataset and full TCGA reference
+  incremental PCA artifacts for the post-GEP gene-quantile dataset and full
+  TCGA reference; randomized artifacts use the `_randomized` directory suffix
 - `full_gene_corr_with_cell_fraction.csv` for reusable, unfiltered correlations
 - `mixed_dataset_summary.json`
 
@@ -807,6 +815,8 @@ and `gene_filtering_reference_file` override their corresponding shared paths.
 - `n_sample_for_pca`
 - `pca_sample_seed`
 - `incremental_pca_batch_size`
+- `comparison_pca_solver`
+- `comparison_pca_threads`
 
 Mixed datasets may override these defaults with the flat dataset-level fields
 listed above.

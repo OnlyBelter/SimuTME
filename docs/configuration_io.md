@@ -220,6 +220,8 @@ Dataset-level Mixed fields can override them.
 - `n_sample_for_pca`
 - `pca_sample_seed`
 - `incremental_pca_batch_size`
+- `comparison_pca_solver`
+- `comparison_pca_threads`
 
 For GEP-filtered segment sampling, `cell_prop_prior` accepts either a mapping
 from output cell types to `[minimum, maximum]` pairs or the
@@ -271,8 +273,8 @@ simulated profiles. It accepts one positive integer or a nonempty list of
 unique positive integers. Each requested count applies to simulated profiles
 only, and every figure also includes the complete TCGA reference. When this
 setting is `null`, SimuTME uses full PCA for datasets with at most 50,000
-generated samples and automatically uses batched IncrementalPCA across all
-simulated samples above 50,000.
+generated samples and streamed randomized PCA across all simulated samples
+above 50,000.
 Each explicit count must not exceed the dataset's `n_samples` or its actual
 generated sample count. For example:
 
@@ -280,17 +282,26 @@ generated sample count. For example:
 n_sample_for_pca: [10000, 50000, 100000, 200000]
 pca_sample_seed: 42
 incremental_pca_batch_size: 5000
+comparison_pca_solver: "auto"
+comparison_pca_threads: 4
 ```
 
-Explicit counts use nested, seeded random subsets. SimuTME fits a separate
-IncrementalPCA model for each explicit count and writes models, coordinates,
-plots, metadata, and PC1 loadings under
-`<mixed_output_dir>/<dataset_name>/pca_by_sample_count/`. Automatic
-IncrementalPCA uses the same artifact structure and includes all generated
-samples. Post-GEP gene-quantile PCA artifacts are stored separately.
-`incremental_pca_batch_size` must be at least twice the number of PCA
-components and applies to both explicit and automatic IncrementalPCA.
-`pca_sample_seed` defaults to `42`. The `pca_runs` and
+Explicit counts use nested, seeded random subsets. With
+`comparison_pca_solver: "auto"`, each fit above 50,000 simulated samples uses
+randomized PCA, while smaller explicit fits use IncrementalPCA. Set the solver
+to `"incremental"` to use the previous batched method or `"randomized"` to
+use the streamed approximation at any sample count. Randomized PCA includes
+all samples in its fit but may change the resulting components and explained
+variance. `comparison_pca_threads` limits numerical threads during comparison
+postprocessing and defaults to `4`; it does not limit candidate generation or
+GEP-filtering PCA.
+
+Randomized artifacts use a separate `pca_by_sample_count_randomized/`
+directory; existing incremental artifacts remain in `pca_by_sample_count/`.
+Post-GEP gene-quantile PCA artifacts are stored separately.
+`incremental_pca_batch_size` controls the row batch size for both streamed
+solvers. `pca_sample_seed` defaults to `42` and also seeds randomized PCA. The
+`pca_runs` and
 `post_gep_quantile_pca_runs` fields in `mixed_dataset_summary.json` list the
 corresponding artifacts.
 
@@ -537,6 +548,8 @@ For SCT datasets:
 - `n_sample_for_pca`
 - `pca_sample_seed`
 - `incremental_pca_batch_size`
+- `comparison_pca_solver`
+- `comparison_pca_threads`
 - `dirichlet_alpha` (only when `sampling_method_prop: "dirichlet"`)
 - `pred_cell_prop_file_path` as an optional dataset-level override of
   `paths.pred_cell_prop_file_path`

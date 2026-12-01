@@ -7,10 +7,12 @@ import yaml
 import logging
 import numpy as np
 import pandas as pd
+from contextlib import nullcontext
 from pathlib import Path
 from joblib import dump, load
 from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Any, Literal, Optional
+from threadpoolctl import threadpool_limits
 
 from .utility import do_pca_analysis, plot_pca, safe_pca_transform
 from .utility import cal_corr_gene_exp_with_cell_frac
@@ -19,6 +21,12 @@ from .utility import ReadH5AD, ReadExp, create_h5ad_dataset
 from .utility import check_dir, non_log2cpm, log2_transform, get_gene_list_filtered_by_quantile_range
 from .simulation import BulkGEPGenerator, SingleCellTypeGEPGenerator, GEPGenerationConfig
 from .simulation.all_cell_neighbors import validate_cell_cap
+from .simulation.comparison_pca import (
+    RANDOMIZED_PCA_OVERSAMPLES,
+    RANDOMIZED_PCA_POWER_ITERATIONS,
+    RANDOMIZED_PCA_VERSION,
+    fit_streaming_comparison_pca,
+)
 from .simulation.sampling import (
     estimate_cell_prop_maxima_from_pred_cell_props,
     estimate_dirichlet_alpha_from_pred_cell_props,
@@ -475,6 +483,8 @@ class SimuConfig:
     n_sample_for_pca: int | List[int] | None = None
     pca_sample_seed: int = 42
     incremental_pca_batch_size: int = 5000
+    comparison_pca_solver: Literal["auto", "incremental", "randomized"] = "auto"
+    comparison_pca_threads: int = 4
     pred_cell_prop_file_path: Path | None = None
     sorted_bulk_expr_file_path: Path | None = None
     sorted_bulk_annot_file_path: Path | None = None
@@ -686,6 +696,8 @@ class ResolvedGeneFilteringParams:
     n_sample_for_pca: Tuple[int, ...] | None = None
     pca_sample_seed: int = 42
     incremental_pca_batch_size: int = 5000
+    comparison_pca_solver: str = "auto"
+    comparison_pca_threads: int = 4
 
 
 def _resolve_optional_path_value(value: Any) -> str | None:
@@ -1151,6 +1163,22 @@ def _resolve_gene_filtering_params(
         raise ValueError(
             f'"incremental_pca_batch_size" must be an integer >= 2 for Mixed dataset "{dataset_name}".'
         )
+    comparison_pca_solver = _resolve_dataset_override(
+        params, config, "comparison_pca_solver", "auto"
+    )
+    if comparison_pca_solver not in ("auto", "incremental", "randomized"):
+        raise ValueError(
+            '"comparison_pca_solver" must be "auto", "incremental", or "randomized".'
+        )
+    comparison_pca_threads = _resolve_dataset_override(
+        params, config, "comparison_pca_threads", 4
+    )
+    if (
+        isinstance(comparison_pca_threads, bool)
+        or not isinstance(comparison_pca_threads, int)
+        or comparison_pca_threads < 1
+    ):
+        raise ValueError('"comparison_pca_threads" must be a positive integer.')
     resolved = ResolvedGeneFilteringParams(
         enabled=enabled,
         reference_file=_resolve_optional_path_value(
@@ -1182,6 +1210,8 @@ def _resolve_gene_filtering_params(
         n_sample_for_pca=n_sample_for_pca,
         pca_sample_seed=pca_sample_seed,
         incremental_pca_batch_size=incremental_pca_batch_size,
+        comparison_pca_solver=comparison_pca_solver,
+        comparison_pca_threads=comparison_pca_threads,
         correlation_reference_dataset=correlation_reference_dataset or None,
         reference_variance_threshold=variance_threshold,
     )
@@ -1221,7 +1251,14 @@ def _resolve_gene_filtering_params(
         )
     if (
         resolved.plot_pca
-        and resolved.n_sample_for_pca is not None
+        and (
+            resolved.n_sample_for_pca is not None
+            or resolved.comparison_pca_solver != "auto"
+            or (
+                isinstance(params.get("n_samples"), int)
+                and params["n_samples"] > AUTO_INCREMENTAL_PCA_SAMPLE_THRESHOLD
+            )
+        )
         and resolved.incremental_pca_batch_size < 2 * resolved.pca_n_components
     ):
         raise ValueError(
@@ -2058,14 +2095,21 @@ def run_bulk_simulation(dataset_name: str,
                 else summary_dirichlet_alpha,
             )
 
-        postprocess_outputs = _run_gene_filtering_postprocess(
-            dataset_name=dataset_name,
-            generated_bulk_gep_fp=generated_bulk_gep_fp,
-            params=params,
-            config=config,
-            resolved_params=resolved_gene_filtering,
-            filtering_space=filtering_space,
+        comparison_threads = (
+            threadpool_limits(
+                limits=getattr(resolved_gene_filtering, "comparison_pca_threads", 4)
+            )
+            if resolved_gene_filtering.plot_pca else nullcontext()
         )
+        with comparison_threads:
+            postprocess_outputs = _run_gene_filtering_postprocess(
+                dataset_name=dataset_name,
+                generated_bulk_gep_fp=generated_bulk_gep_fp,
+                params=params,
+                config=config,
+                resolved_params=resolved_gene_filtering,
+                filtering_space=filtering_space,
+            )
         postprocess_outputs.update(distance_plot_paths)
         if full_gene_corr_file is not None:
             postprocess_outputs["full_gene_corr_with_cell_fraction_file"] = str(full_gene_corr_file)
@@ -2452,6 +2496,57 @@ def _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp: str | Path, dataset
     return Path(generated_bulk_gep_fp).parent / dataset_name
 
 
+def _comparison_pca_runs_match(
+    runs: Any,
+    sample_counts: Tuple[int, ...],
+    solver: str,
+    artifact_subdir: str,
+    gene_params: ResolvedGeneFilteringParams,
+    generated_file: str | Path,
+) -> bool:
+    if not isinstance(runs, list) or len(runs) != len(sample_counts):
+        return False
+    runs_by_count = {}
+    for run in runs:
+        if not isinstance(run, dict) or not isinstance(run.get("sample_count"), int):
+            return False
+        runs_by_count[run["sample_count"]] = run
+    for count in sample_counts:
+        run = runs_by_count.get(count)
+        if not run or not run.get("pca_model_file"):
+            return False
+        expected_solver = _comparison_pca_solver(count, solver)
+        expected_dir = (
+            f"{artifact_subdir}_randomized"
+            if expected_solver == "randomized" else artifact_subdir
+        )
+        if Path(run["pca_model_file"]).parent.name != expected_dir:
+            return False
+        if expected_solver == "randomized":
+            metadata_path = Path(run["pca_model_file"]).with_suffix(".metadata.json")
+            try:
+                identity = json.loads(metadata_path.read_text(encoding="utf-8"))["identity"]
+                generated_stat = Path(generated_file).stat()
+            except (OSError, ValueError, KeyError, TypeError):
+                return False
+            expected_settings = {
+                "comparison_pca_solver": RANDOMIZED_PCA_VERSION,
+                "randomized_pca_oversamples": RANDOMIZED_PCA_OVERSAMPLES,
+                "randomized_pca_power_iterations": RANDOMIZED_PCA_POWER_ITERATIONS,
+                "pca_sample_seed": gene_params.pca_sample_seed,
+                "incremental_pca_batch_size": gene_params.incremental_pca_batch_size,
+                "comparison_components": gene_params.pca_n_components,
+                "generated_file": str(Path(generated_file).resolve()),
+                "generated_file_size": generated_stat.st_size,
+                "generated_file_mtime_ns": generated_stat.st_mtime_ns,
+            }
+            if not isinstance(identity, dict) or any(
+                identity.get(key) != value for key, value in expected_settings.items()
+            ):
+                return False
+    return True
+
+
 def _load_completed_mixed_summary(
     dataset_name: str,
     generated_bulk_gep_fp: str | Path,
@@ -2513,12 +2608,33 @@ def _load_completed_mixed_summary(
             or summary.get("pca_runs")
         ):
             return None
+        comparison_solver = getattr(gene_filtering, "comparison_pca_solver", "auto")
+        sample_counts = _effective_pca_sample_counts(
+            n_samples, getattr(gene_filtering, "n_sample_for_pca", None),
+            comparison_solver,
+        )
+        if sample_counts is not None and not _comparison_pca_runs_match(
+            summary.get("pca_runs"), sample_counts, comparison_solver,
+            "pca_by_sample_count", gene_filtering, generated_bulk_gep_fp,
+        ):
+            return None
         if (
             gene_filtering.enabled
             and "quantile_range" in gene_filtering.filtering_type
             and not (
                 summary.get("post_gep_quantile_pca_plot_file")
                 or summary.get("post_gep_quantile_pca_runs")
+            )
+        ):
+            return None
+        if (
+            sample_counts is not None
+            and gene_filtering.enabled
+            and "quantile_range" in gene_filtering.filtering_type
+            and not _comparison_pca_runs_match(
+                summary.get("post_gep_quantile_pca_runs"), sample_counts,
+                comparison_solver, "post_gep_quantile_all_tcga_pca_by_sample_count",
+                gene_filtering, summary["filtered_bulk_gep_file"],
             )
         ):
             return None
@@ -2642,6 +2758,7 @@ def _post_gep_rebuild_artifacts(
     for sampled_dir in (
         result_dir / "post_gep_quantile_pca_by_sample_count",
         result_dir / "post_gep_quantile_all_tcga_pca_by_sample_count",
+        result_dir / "post_gep_quantile_all_tcga_pca_by_sample_count_randomized",
     ):
         if sampled_dir.is_symlink():
             raise ValueError(f"Post-GEP PCA directory must not be a symlink: {sampled_dir}")
@@ -3015,7 +3132,8 @@ def _plot_post_gep_gene_quantile_pca(
         )
 
     sample_counts = _effective_pca_sample_counts(
-        n_samples, gene_params.n_sample_for_pca
+        n_samples, gene_params.n_sample_for_pca,
+        getattr(gene_params, "comparison_pca_solver", "auto"),
     )
     if sample_counts is not None:
         pca_runs = _run_sample_count_pca(
@@ -3147,6 +3265,8 @@ def _comparison_plot_inputs(coordinates, n_simulated, dataset_name, reference_co
 
 
 def _pca_batch_slices(n_rows: int, batch_size: int, min_batch_size: int) -> List[Tuple[int, int]]:
+    if batch_size < min_batch_size:
+        raise ValueError("PCA batch size must be at least the number of components.")
     if n_rows < min_batch_size:
         raise ValueError(
             f"IncrementalPCA needs at least {min_batch_size} combined samples; found {n_rows}."
@@ -3177,12 +3297,22 @@ def _pca_batch_slices(n_rows: int, batch_size: int, min_batch_size: int) -> List
 def _effective_pca_sample_counts(
     n_samples: int,
     configured_counts: Tuple[int, ...] | None,
+    solver: str = "auto",
 ) -> Tuple[int, ...] | None:
     if configured_counts is not None:
         return configured_counts
-    if n_samples > AUTO_INCREMENTAL_PCA_SAMPLE_THRESHOLD:
+    if solver in ("randomized", "incremental") or n_samples > AUTO_INCREMENTAL_PCA_SAMPLE_THRESHOLD:
         return (n_samples,)
     return None
+
+
+def _comparison_pca_solver(sample_count: int, requested: str) -> str:
+    if requested == "auto":
+        return (
+            "randomized" if sample_count > AUTO_INCREMENTAL_PCA_SAMPLE_THRESHOLD
+            else "incremental"
+        )
+    return requested
 
 
 def _iter_sampled_pca_batches(
@@ -3204,7 +3334,10 @@ def _iter_sampled_pca_batches(
         if start < n_simulated:
             sim_stop = min(stop, n_simulated)
             rows = selected_rows[start:sim_stop]
-            values = bulk.X[rows, :]
+            if len(rows) and rows[-1] - rows[0] + 1 == len(rows):
+                values = bulk.X[int(rows[0]):int(rows[-1]) + 1, :]
+            else:
+                values = bulk.X[rows, :]
             values = values.toarray() if hasattr(values, "toarray") else np.asarray(values)
             values = np.asarray(values[:, gene_indices], dtype=np.float32)
             if not simulated_is_normalized_log:
@@ -3250,6 +3383,30 @@ def _run_sample_count_pca(
     artifact_subdir: str = "pca_by_sample_count",
     reference_color_code: np.ndarray | None = None,
 ) -> List[Dict[str, str | int]]:
+    threads = getattr(gene_params, "comparison_pca_threads", 4)
+    with threadpool_limits(limits=threads):
+        return _run_sample_count_pca_impl(
+            generated_file, reference_log, genes, dataset_name, result_dir, gene_params,
+            simulated_is_normalized_log=simulated_is_normalized_log,
+            sample_counts=sample_counts,
+            artifact_subdir=artifact_subdir,
+            reference_color_code=reference_color_code,
+        )
+
+
+def _run_sample_count_pca_impl(
+    generated_file: str | Path,
+    reference_log: pd.DataFrame,
+    genes: List[str],
+    dataset_name: str,
+    result_dir: str | Path,
+    gene_params: ResolvedGeneFilteringParams,
+    *,
+    simulated_is_normalized_log: bool,
+    sample_counts: Tuple[int, ...] | None = None,
+    artifact_subdir: str = "pca_by_sample_count",
+    reference_color_code: np.ndarray | None = None,
+) -> List[Dict[str, str | int]]:
     import anndata as ad
     from sklearn.decomposition import IncrementalPCA
 
@@ -3258,8 +3415,6 @@ def _run_sample_count_pca(
     )
     if sample_counts is None:
         raise ValueError("IncrementalPCA requires at least one simulated sample count.")
-    pca_dir = Path(result_dir) / artifact_subdir
-    pca_dir.mkdir(parents=True, exist_ok=True)
     generated_file = Path(generated_file)
     generated_stat = generated_file.stat()
     bulk = ad.read_h5ad(generated_file, backed="r")
@@ -3297,6 +3452,18 @@ def _run_sample_count_pca(
         )
         sample_names = pd.Index(bulk.obs_names)
         for sample_count in sample_counts:
+            solver = _comparison_pca_solver(
+                sample_count, getattr(gene_params, "comparison_pca_solver", "auto")
+            )
+            pca_dir = Path(result_dir) / (
+                f"{artifact_subdir}_randomized" if solver == "randomized" else artifact_subdir
+            )
+            pca_dir.mkdir(parents=True, exist_ok=True)
+            logging.info(
+                "Comparison PCA for %s: solver=%s, samples=%d, reference=%d, threads=%d.",
+                dataset_name, solver, sample_count, len(reference_log),
+                getattr(gene_params, "comparison_pca_threads", 4),
+            )
             selected_rows = selections[sample_count]
             selected_ids = sample_names.take(selected_rows).astype(str).tolist()
             model_path = pca_dir / (
@@ -3326,6 +3493,10 @@ def _run_sample_count_pca(
                 "incremental_pca_batch_size": gene_params.incremental_pca_batch_size,
                 "comparison_components": gene_params.pca_n_components,
             }
+            if solver == "randomized":
+                identity["comparison_pca_solver"] = RANDOMIZED_PCA_VERSION
+                identity["randomized_pca_oversamples"] = RANDOMIZED_PCA_OVERSAMPLES
+                identity["randomized_pca_power_iterations"] = RANDOMIZED_PCA_POWER_ITERATIONS
             if reference_color_code is not None:
                 identity["reference_color_hash"] = identity_hash(
                     np.asarray(reference_color_code).tolist()
@@ -3348,10 +3519,6 @@ def _run_sample_count_pca(
                         "use a fresh dataset output directory."
                     )
             else:
-                pca = IncrementalPCA(
-                    n_components=gene_params.pca_n_components,
-                    batch_size=gene_params.incremental_pca_batch_size,
-                )
                 batch_args = (
                     bulk,
                     selected_rows,
@@ -3362,8 +3529,27 @@ def _run_sample_count_pca(
                     gene_params.pca_n_components,
                     simulated_is_normalized_log,
                 )
-                for _, _, batch in _iter_sampled_pca_batches(*batch_args):
-                    pca.partial_fit(batch)
+                if solver == "randomized":
+                    pca = fit_streaming_comparison_pca(
+                        lambda: _iter_sampled_pca_batches(*batch_args),
+                        n_samples=sample_count + len(reference_log),
+                        n_features=len(genes),
+                        n_components=gene_params.pca_n_components,
+                        seed=gene_params.pca_sample_seed,
+                    )
+                elif solver == "incremental":
+                    pca = IncrementalPCA(
+                        n_components=gene_params.pca_n_components,
+                        batch_size=gene_params.incremental_pca_batch_size,
+                    )
+                    total_rows = sample_count + len(reference_log)
+                    for _, stop, batch in _iter_sampled_pca_batches(*batch_args):
+                        pca.partial_fit(batch)
+                        logging.info(
+                            "Comparison PCA incremental fit: %d/%d samples.", stop, total_rows
+                        )
+                else:
+                    raise ValueError(f"Unsupported comparison PCA solver: {solver!r}.")
 
                 n_saved_components = min(3, gene_params.pca_n_components)
                 simulated_scores = np.empty(
@@ -3374,6 +3560,10 @@ def _run_sample_count_pca(
                 )
                 for start, stop, batch in _iter_sampled_pca_batches(*batch_args):
                     scores = pca.transform(batch)[:, :n_saved_components]
+                    logging.info(
+                        "Comparison PCA projection: %d/%d samples.",
+                        stop, sample_count + len(reference_log),
+                    )
                     sim_stop = min(stop, sample_count)
                     if start < sim_stop:
                         simulated_scores[start:sim_stop] = scores[:sim_stop - start]
@@ -3619,7 +3809,8 @@ def _postprocess_fixed_gene_filter(dataset_name, generated_file, gene_params, fi
             if bulk.var_names.tolist() != filtering_space.genes:
                 raise ValueError("Accepted artifact gene order differs from the fixed gene list G.")
             sample_counts = _effective_pca_sample_counts(
-                bulk.n_obs, gene_params.n_sample_for_pca
+                bulk.n_obs, gene_params.n_sample_for_pca,
+                getattr(gene_params, "comparison_pca_solver", "auto"),
             )
             if sample_counts is not None:
                 if (
@@ -3786,7 +3977,8 @@ def _run_gene_filtering_postprocess(
         bulk = ad.read_h5ad(generated_bulk_gep_fp, backed="r")
         try:
             sample_counts = _effective_pca_sample_counts(
-                bulk.n_obs, resolved_params.n_sample_for_pca
+                bulk.n_obs, resolved_params.n_sample_for_pca,
+                getattr(resolved_params, "comparison_pca_solver", "auto"),
             )
             if sample_counts is not None:
                 tcga_exp = ReadExp(
