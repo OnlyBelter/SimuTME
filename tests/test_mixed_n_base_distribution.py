@@ -66,6 +66,7 @@ def _run_summary(
         gene_filtering=SimpleNamespace(
             enabled=False,
             correlation_reference_dataset=None,
+            reference_variance_threshold=None,
         ),
         postprocess_outputs={},
         n_base_values=n_base_values,

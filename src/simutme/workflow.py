@@ -4356,6 +4356,7 @@ def _build_mixed_dataset_summary(
         "gep_filtering_removed_n_samples": gep_filtering_removed_n_samples,
         "gene_filtering_enabled": gene_filtering.enabled,
         "gene_filtering_type": gene_filtering.filtering_type if gene_filtering.enabled else None,
+        "gene_filtering_reference_variance_threshold": gene_filtering.reference_variance_threshold,
         "gene_filtering_correlation_reference_dataset": gene_filtering.correlation_reference_dataset,
         "filtered_bulk_gep_file": postprocess_outputs.get("filtered_bulk_gep_file"),
         "filtered_n_samples": filtered_shape[0] if filtered_shape else None,

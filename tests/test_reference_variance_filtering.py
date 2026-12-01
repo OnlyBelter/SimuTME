@@ -91,6 +91,7 @@ def test_end_to_end_variance_summary_and_cached_loading_exports(workflow_case):
     output = workflow.run_bulk_simulation("target", params, config)
     directory = Path(output).parent / "target"
     summary = json.loads((directory / "mixed_dataset_summary.json").read_text())
+    assert summary["gene_filtering_reference_variance_threshold"] == 1.0
     assert summary["reference_variance_removed_n_genes"] == 1
     model = load(summary["pca_model_file"])
     path = Path(summary["pca_gene_loadings_PC1_file"])

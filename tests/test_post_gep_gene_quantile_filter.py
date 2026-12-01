@@ -173,6 +173,7 @@ def test_combined_mode_writes_separate_renormalized_h5ad_and_summary(tmp_path):
             enabled=True,
             filtering_type="high_corr_gene_and_quantile_range",
             correlation_reference_dataset="source",
+            reference_variance_threshold=None,
         ),
         postprocess_outputs=outputs,
         filtering_space=space,
@@ -319,6 +320,7 @@ def test_combined_mode_adds_separate_post_quantile_pca_figure(tmp_path, monkeypa
             enabled=True,
             filtering_type="high_corr_gene_and_quantile_range",
             correlation_reference_dataset="source",
+            reference_variance_threshold=None,
         ),
         postprocess_outputs=outputs,
     )

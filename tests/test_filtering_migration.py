@@ -911,6 +911,7 @@ def test_build_mixed_dataset_summary_writes_expected_fields(tmp_path: Path, monk
         result_dir / "full_gene_corr_with_cell_fraction.csv"
     )
     assert summary["gene_filtering_type"] == "high_corr_gene"
+    assert summary["gene_filtering_reference_variance_threshold"] is None
 
 
 def test_build_mixed_dataset_summary_writes_null_gep_filtering_totals_when_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -965,6 +966,7 @@ def test_build_mixed_dataset_summary_writes_null_gep_filtering_totals_when_disab
             pca_n_components=2,
             pca_figsize=(5.0, 5.0),
             correlation_reference_dataset="Mixed_Correlation_Source",
+            reference_variance_threshold=1.0,
         ),
         postprocess_outputs={
             "gene_list_file": str(all_gene_list),
@@ -987,6 +989,7 @@ def test_build_mixed_dataset_summary_writes_null_gep_filtering_totals_when_disab
     assert summary["gep_pca_n_components"] is None
     assert summary["gep_filtering_n_pcs"] is None
     assert summary["gene_filtering_correlation_reference_dataset"] == "Mixed_Correlation_Source"
+    assert summary["gene_filtering_reference_variance_threshold"] == 1.0
     assert summary["full_gene_corr_with_cell_fraction_file"].endswith(
         "full_gene_corr_with_cell_fraction.csv"
     )
