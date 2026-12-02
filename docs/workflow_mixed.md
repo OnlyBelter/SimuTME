@@ -451,6 +451,63 @@ completion order, but parallel draws need not match historical serial draws.
 Parallel workers preserve the configured filtering and sampling rules, but
 their seeded random draws differ from existing serial runs.
 
+### Generate distinct parallel replicates
+
+Separate runs on different dates can generate identical datasets when they use
+the same inputs, settings, batch size, and seeds. The dataset name and date
+don't change the random stream. For example, separately generated LIHC and LGG
+dataset pairs were found to have identical sample IDs, cell fractions, and
+expression values despite having different names.
+
+To generate distinct parallel Mixed replicates from the same SCT reference:
+
+1. Give each replicate a new dataset name or output location so it doesn't
+   reuse existing outputs or checkpoints.
+2. Set a different nonnegative `mixed_candidate_seed` for each replicate.
+   For segment sampling, this changes the candidate fraction, SCT-profile,
+   and subgroup-filtering random streams.
+3. For Dirichlet sampling, also set a different `dirichlet_sampling_seed`
+   when it is explicitly configured. If it is `null`, the parallel fraction
+   stream instead derives from `mixed_candidate_seed`.
+
+For example, add these fields to two otherwise equivalent Mixed dataset
+definitions:
+
+```yaml
+datasets:
+  Mixed_LIHC_replicate_1:
+    mixed_candidate_workers: 8
+    mixed_candidate_seed: 42
+  Mixed_LIHC_replicate_2:
+    mixed_candidate_workers: 8
+    mixed_candidate_seed: 43
+```
+
+The example shows only the fields that distinguish the replicates; retain the
+other required Mixed settings in each definition. Dataset-level seed values
+override global `parameters` values. For explicitly seeded Dirichlet
+replicates, also set distinct dataset-level `dirichlet_sampling_seed` values.
+Keeping that seed fixed repeats the pre-filter Dirichlet fraction draws even
+when the candidate seed changes.
+
+`n_base_seed` controls averaging-depth assignments when creating SCT profiles;
+it doesn't replace the Mixed candidate seed. Reusing the same SCT reference is
+appropriate when only the Mixed draws need to vary. To vary SCT averaging
+depths as well, use a different `n_base_seed` with `n_base_values`, generate a
+new SCT reference, and point the Mixed dataset at it. This seed does not
+control all SCT sampling randomness. `pca_sample_seed` affects diagnostic PCA
+and doesn't generate new Mixed samples. With `mixed_candidate_workers: 0`,
+the serial path does not use `mixed_candidate_seed` to control all randomness.
+
+Different seeds produce different random streams, but they don't guarantee
+that samples are disjoint or statistically independent. Generated sample IDs
+can also overlap across replicates, so distinguish their sources when
+combining datasets. For a held-out evaluation, also consider shared SCT
+profiles and source cells. When comparing the effect of one simulation
+setting, keeping seeds fixed can instead help isolate that change.
+
+### Benchmark parallel candidates
+
 Benchmark before choosing a worker count. From the directory used to run the
 configuration, run the following command with paths for the real SCT file,
 TCGA configuration, and previously selected fixed gene list:

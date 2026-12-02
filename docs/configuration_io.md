@@ -165,6 +165,12 @@ The parallel engine uses deterministic batch seeds. For unchanged inputs,
 seed, and batch size, its output is independent of worker count, but does not
 reproduce historical serial random draws. Changing the seed requires a new
 output location. Do not use a serial intermediate as a parallel checkpoint.
+Changing only the dataset name or run date doesn't change the random stream.
+To generate distinct Mixed replicates, change `mixed_candidate_seed` and use a
+fresh dataset name or output location. For Dirichlet replicates, also change
+`dirichlet_sampling_seed` if it is explicitly set. See
+[generate distinct parallel replicates](workflow_mixed.md#generate-distinct-parallel-replicates)
+for examples and other seed roles.
 The coordinator validates checkpoints and intermediate files before resuming;
 inconsistent files cause an error and are not automatically removed.
 An exclusive lock prevents two parallel runs from writing the same target.
