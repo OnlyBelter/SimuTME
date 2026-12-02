@@ -41,6 +41,7 @@ from .simulation.sampling import (
 from .sct_imputation import run_sorted_bulk_guided_sct_imputation
 from .simulation.sample_diversity import run_sct_sample_diversity_analysis
 from .simulation.simu_helper import normalize_n_base_values
+from .simulation.sampling_seeds import validate_seed
 from .simulation.filtering import (
     FixedGeneFilter, NORMALIZATION_VERSION, identity_hash,
     normalize_selected, select_fixed_genes, reference_variance_mask, validate_metadata,
@@ -448,6 +449,8 @@ class SimuConfig:
     # Filtering parameters
     gep_filtering_quantile: Tuple[float, float]
     n_base_seed: int = 42
+    sct_sampling_seed: int | None = None
+    mixed_serial_seed: int | None = None
     gene_quantile_range: List[float] = field(default_factory=lambda: [0.005, 0.5, 0.995])
     pca_n_components: float = 0.9
     gene_list_type: str = "high_corr_gene"
@@ -567,6 +570,8 @@ class SimuConfig:
             or self.n_base_seed < 0
         ):
             raise ValueError('"parameters.n_base_seed" must be a nonnegative integer.')
+        validate_seed(self.sct_sampling_seed, "parameters.sct_sampling_seed")
+        validate_seed(self.mixed_serial_seed, "parameters.mixed_serial_seed")
 
         required_path_fields = (
             "simu_bulk_dir",
@@ -1386,6 +1391,11 @@ def _resolve_configured_segment_prior(
 def preflight_segment_cell_prop_priors(config: SimuConfig, datasets: Dict[str, Dict[str, Any]]) -> None:
     """Validate segment prior settings for all datasets before simulation."""
     for dataset_name, params in datasets.items():
+        for seed_name in ("sct_sampling_seed", "mixed_serial_seed"):
+            validate_seed(
+                _resolve_dataset_override(params, config, seed_name, getattr(config, seed_name, None)),
+                f'{seed_name} for dataset "{dataset_name}"',
+            )
         _resolve_configured_segment_prior(dataset_name, params, config)
         _resolve_parallel_candidate_settings(dataset_name, params, config)
 
@@ -1608,6 +1618,16 @@ def run_bulk_simulation(dataset_name: str,
             else:
                 n_base_for_sampling = n_base
                 n_base_seed = config.n_base_seed
+            sct_sampling_seed = validate_seed(
+                _resolve_dataset_override(
+                    params, config, "sct_sampling_seed",
+                    getattr(config, "sct_sampling_seed", None),
+                ),
+                "sct_sampling_seed",
+            )
+            seed_options = (
+                {} if sct_sampling_seed is None else {"sct_sampling_seed": sct_sampling_seed}
+            )
             sct_generator.generate_samples(n_sample_each_cell_type=params['n_samples'],
                                            sample_type='positive',
                                            simu_method='ave',  # average multiple cells to get one sct GEP
@@ -1616,7 +1636,8 @@ def run_bulk_simulation(dataset_name: str,
                                            n_base_seed=n_base_seed,
                                            sampling_method=sampling_method_gep, # sampling method for finding single cells
                                            neighbor_sampling_scheme=neighbor_sampling_scheme,
-                                           max_cells_per_cell_type=max_cells_per_cell_type
+                                           max_cells_per_cell_type=max_cells_per_cell_type,
+                                           **seed_options,
                                            )
             logging.info(f"   > Single-Cell-Type Dataset Generation Completed for {dataset_name}")
         else:
@@ -1974,6 +1995,13 @@ def run_bulk_simulation(dataset_name: str,
                 filtering_space=filtering_space,
                 mixed_candidate_workers=mixed_candidate_workers,
                 mixed_candidate_seed=mixed_candidate_seed,
+                mixed_serial_seed=validate_seed(
+                    _resolve_dataset_override(
+                        params, config, "mixed_serial_seed",
+                        getattr(config, "mixed_serial_seed", None),
+                    ),
+                    "mixed_serial_seed",
+                ),
             )
             if simu_mode == "simulation_for_stat":
                 bulk_generator.generate_statistics(gep_gen_config, max_batches=max_batches)
@@ -2169,6 +2197,9 @@ def run_bulk_simulation(dataset_name: str,
             n_base_assignment_file=n_base_assignment_file,
             sampled_sct_cell_id_file=getattr(
                 bulk_generator, "sampled_sc_cell_id_file_path", None
+            ),
+            serial_sampling_seed_metadata=getattr(
+                bulk_generator, "serial_sampling_seed_metadata", None
             ),
         )
         if rebuild_marker is not None:
@@ -4449,6 +4480,7 @@ def _build_mixed_dataset_summary(
     n_base_values: List[int] | None = None,
     n_base_assignment_file: str | Path | None = None,
     sampled_sct_cell_id_file: str | Path | None = None,
+    serial_sampling_seed_metadata: Dict[str, Any] | None = None,
 ) -> Path:
     summary_dir = _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp, dataset_name)
     check_dir(summary_dir)
@@ -4486,6 +4518,10 @@ def _build_mixed_dataset_summary(
         and getattr(filtering_space, "gep_filtering_parameters_by_cancer_type", None) is not None
     ):
         gep_filtering_pca_target = gep_filtering.pca_n_components
+    if serial_sampling_seed_metadata is None and generated_bulk_gep_fp:
+        seed_path = Path(generated_bulk_gep_fp).with_suffix(".sampling-seed.json")
+        if seed_path.is_file():
+            serial_sampling_seed_metadata = json.loads(seed_path.read_text(encoding="utf-8"))
     generated_shape = _get_h5ad_shape(generated_bulk_gep_fp)
     filtered_shape = _get_h5ad_shape(postprocess_outputs.get("filtered_bulk_gep_file"))
     gene_list_file = postprocess_outputs.get("gene_list_file")
@@ -4571,6 +4607,10 @@ def _build_mixed_dataset_summary(
         "gep_filtering_distance_plot_svg": postprocess_outputs.get("gep_filtering_distance_plot_svg"),
     }
     summary.update(n_base_distribution_metadata)
+    if serial_sampling_seed_metadata is not None:
+        summary["mixed_serial_seed"] = serial_sampling_seed_metadata["seed"]
+        summary["mixed_serial_seed_source"] = serial_sampling_seed_metadata["source"]
+        summary["mixed_serial_seed_version"] = serial_sampling_seed_metadata["version"]
     if retention_summary is not None:
         summary.update(retention_summary)
     for key in (

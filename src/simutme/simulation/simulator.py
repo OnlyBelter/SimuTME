@@ -35,6 +35,18 @@ from .simu_helper import (sample_random, get_sample_id_random, sample_with_neigh
                           should_use_neighbor_sampling, append_to_csv, SimuMethod, DatasetType,
                           NeighborSamplingScheme)
 from .nneighbors_shared_memory import NeighborData
+from .sampling_seeds import (
+    MIXED_CANCER_TYPE_STREAM,
+    MIXED_FRACTION_STREAM,
+    MIXED_NOISE_STREAM,
+    MIXED_SCT_STREAM,
+    MIXED_SUBGROUP_STREAM,
+    file_identity,
+    resolve_dataset_seed,
+    stream_rng,
+    stream_words,
+    validate_seed,
+)
 from .filtering import (
     FixedGeneFilter, validate_gep_filtering_method, validate_metadata, write_metadata,
 )
@@ -98,6 +110,7 @@ class GEPGenerationConfig:
     filtering_space: Optional[FixedGeneFilter] = None
     mixed_candidate_workers: int = 0
     mixed_candidate_seed: Optional[int] = None
+    mixed_serial_seed: Optional[int] = None
     n_subgroup: Optional[int] = None
     max_samples_per_cancer_type: Optional[int] = None
 
@@ -118,6 +131,7 @@ class GEPGenerationConfig:
             or self.mixed_candidate_seed < 0
         ):
             raise ValueError('"mixed_candidate_seed" must be a non-negative integer or null.')
+        validate_seed(self.mixed_serial_seed, "mixed_serial_seed")
         if self.n_subgroup is not None and (
             isinstance(self.n_subgroup, bool)
             or not isinstance(self.n_subgroup, (int, np.integer))
@@ -361,6 +375,7 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         self.gep_filtering_n_pcs_max = None
         self.gep_filtering_subgroup_pca_batches = 0
         self.resolved_dirichlet_alpha = None
+        self.serial_sampling_seed_metadata = None
         self.max_samples_per_cancer_type = None
         self.gep_retained_n_samples_by_cancer_type = None
         self.gep_discarded_by_cancer_type_limit = 0
@@ -727,6 +742,54 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
         self.filtering_space = config.filtering_space
         self.parallel_worker_count = config.mixed_candidate_workers
+        self.serial_sampling_seed_metadata = None
+        seed_path = self.generated_bulk_gep_fp.with_suffix(".sampling-seed.json")
+        if not config.mixed_candidate_workers and self.generated_bulk_gep_fp.exists() and seed_path.exists():
+            self.serial_sampling_seed_metadata = json.loads(seed_path.read_text(encoding="utf-8"))
+        if not config.mixed_candidate_workers and not self.generated_bulk_gep_fp.exists():
+            settings = {
+                item.name: getattr(config, item.name)
+                for item in fields(config)
+                if item.name not in (
+                    "filtering_space", "log_file_path", "n_threads", "show_filtering_info",
+                    "mixed_candidate_workers", "mixed_candidate_seed", "mixed_serial_seed",
+                )
+            }
+            settings.update({
+                "sct_source": (
+                    file_identity(self.sct_dataset_file_path)
+                    if config.simu_method == SimuMethod.MULTIPLY else None
+                ),
+                "merged_sc_source": (
+                    file_identity(self.merged_sc_fp)
+                    if config.simu_method == SimuMethod.AVERAGE else None
+                ),
+                "predicted_cell_proportions": (
+                    file_identity(config.pred_cell_prop_file_path)
+                    if config.sampling_method_prop == "dirichlet"
+                    or config.segment_fraction_max_caps else None
+                ),
+                "cell_types": self.cell_fraction_type2subtype,
+                "total_rna_coefficient": self.total_rna_coefficient,
+                "filtering_identity": (
+                    {
+                        key: copy.deepcopy(value)
+                        for key, value in self.filtering_space.identity.items()
+                        if key != "generation"
+                    }
+                    if self.filtering_space is not None else None
+                ),
+            })
+            self.serial_sampling_seed_metadata = resolve_dataset_seed(
+                seed_path, config.mixed_serial_seed, settings,
+                [self.generated_bulk_gep_csv_fp, self.generated_cell_fraction_fp,
+                 self.sampled_sc_cell_id_file_path],
+            )
+            logger.info(
+                "Serial Mixed sampling seed: %s (%s), metadata: %s",
+                self.serial_sampling_seed_metadata["seed"],
+                self.serial_sampling_seed_metadata["source"], seed_path,
+            )
         if config.mixed_candidate_workers:
             self._validate_parallel_checkpoint()
         if self.filtering_space is not None:
@@ -800,6 +863,15 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             and config.dirichlet_sampling_seed is not None
         ):
             dirichlet_rng = np.random.default_rng(config.dirichlet_sampling_seed)
+            for batch in range(self.n_round):
+                generate_cell_fraction(
+                    sampling_method="dirichlet",
+                    n_cell_frac=candidate_batch_size,
+                    sample_prefix=f"s_dirichlet_{batch}",
+                    cell_type2subtype=self.cell_fraction_type2subtype,
+                    dirichlet_alpha=dirichlet_alpha,
+                    rng=dirichlet_rng,
+                )
 
         with tqdm(total=self.n_samples) as pbar:
             if self.generated_bulk_gep_counter != 0:
@@ -808,6 +880,11 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             while self.generated_bulk_gep_counter < self.n_samples:
                 # 1. Generate Fractions
                 batch_started = perf_counter()
+                master_seed = self.serial_sampling_seed_metadata["seed"]
+                fraction_rng = (
+                    stream_rng(master_seed, MIXED_FRACTION_STREAM, self.n_round)
+                    if config.sampling_method_prop == "segment" else dirichlet_rng
+                )
                 generated_cell_frac = generate_cell_fraction(
                     sampling_method=config.sampling_method_prop,
                     n_cell_frac=candidate_batch_size,
@@ -815,7 +892,7 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                     cell_prop_prior=config.cell_prop_prior if config.filtering else None,
                     cell_type2subtype=self.cell_fraction_type2subtype,
                     dirichlet_alpha=dirichlet_alpha,
-                    rng=dirichlet_rng,
+                    rng=fraction_rng,
                     max_segment_sampling_attempts=(
                         max(10000, candidate_batch_size * 500)
                         if config.sampling_method_prop == "segment"
@@ -843,18 +920,24 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                     cell_frac=generated_cell_frac,
                     n_threads=n_threads,
                     obs_df=obs_df,
-                    sc_dataset=sc_dataset_key
+                    sc_dataset=sc_dataset_key,
+                    rng=stream_rng(master_seed, MIXED_SCT_STREAM, self.n_round),
                 )
                 sampling_finished = perf_counter()
 
                 # 3. Aggregate Expression
+                noise_options = (
+                    {"noise_rng": stream_rng(master_seed, MIXED_NOISE_STREAM, self.n_round)}
+                    if config.add_noise else {}
+                )
                 simulated_gep = self._map_cell_id2exp(
                     selected_cell_id=selected_cell_ids,
                     simu_method=config.simu_method,
                     sc_dataset=sc_dataset_key,
                     cell_frac=generated_cell_frac,
                     add_noise=config.add_noise,
-                    noise_params=config.noise_params
+                    noise_params=config.noise_params,
+                    **noise_options,
                 )
                 aggregation_finished = perf_counter()
 
@@ -866,8 +949,14 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                 if self.filtering_space is not None:
                     pre_filter_n_samples = len(simulated_gep)
                     filter_options = {}
+                    if self.filtering_space.uses_subgroup_reference:
+                        filter_options["subgroup_seed"] = int(
+                            stream_words(master_seed, MIXED_SUBGROUP_STREAM, self.n_round)[0]
+                        )
                     if self.max_samples_per_cancer_type is not None:
-                        filter_options["cancer_type"] = np.random.choice(self._eligible_uncapped_types())
+                        filter_options["cancer_type"] = stream_rng(
+                            master_seed, MIXED_CANCER_TYPE_STREAM, self.n_round
+                        ).choice(self._eligible_uncapped_types())
                     simulated_gep = self.filtering_space.filter(
                         simulated_gep, batch_id=self.n_round, **filter_options,
                     )
@@ -971,9 +1060,14 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             for item in fields(config)
             if item.name not in (
                 "filtering_space", "log_file_path", "n_threads", "show_filtering_info",
-                "mixed_candidate_workers", "mixed_candidate_seed",
+                "mixed_candidate_workers", "mixed_candidate_seed", "mixed_serial_seed",
             )
         }
+        if getattr(self, "serial_sampling_seed_metadata", None) is not None:
+            generation["serial_sampling"] = {
+                "version": self.serial_sampling_seed_metadata["version"],
+                "seed": self.serial_sampling_seed_metadata["seed"],
+            }
         if config.max_samples_per_cancer_type is None:
             generation.pop("max_samples_per_cancer_type")
         else:
@@ -1546,6 +1640,8 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             cell_distance_dict: Optional[Dict[str, NeighborData]] = None,
             sampling_method_gep: str = 'random',
             neighbor_sampling_scheme: str = NeighborSamplingScheme.SINGLE_ANCHOR,
+            rng=None,
+            task_seeds=None,
     ) -> pd.DataFrame:
         """Select single cells to construct bulk samples."""
         if total_cell_number is not None:
@@ -1559,6 +1655,7 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
         # Execute sampling based on method
         if should_use_neighbor_sampling(sc_dataset, sampling_method_gep):
+            neighbor_options = {} if task_seeds is None else {"task_seeds": task_seeds}
             results = sample_with_neighbors(
                 sampled_cell_ids,
                 obs_df,
@@ -1567,11 +1664,13 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                 minimum_n_base=minimum_n_base,
                 sc_dataset=sc_dataset or DatasetType.MERGED_SC,
                 neighbor_sampling_scheme=neighbor_sampling_scheme,
+                **neighbor_options,
             )
         else:
+            random_options = {} if rng is None else {"rng": rng}
             results = sample_random(
                 sampled_cell_ids, obs_df, sep_by_patient,
-                sc_dataset, minimum_n_base, n_threads
+                sc_dataset, minimum_n_base, n_threads, **random_options
             )
 
         # Format results
@@ -1583,7 +1682,8 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
     def _map_cell_id2exp(self, selected_cell_id: pd.DataFrame, sc_dataset: str = DatasetType.MERGED_SC,
                          simu_method: str = SimuMethod.AVERAGE, cell_frac: pd.DataFrame = None,
-                         gep_type='MCT', add_noise: bool = False, noise_params: tuple = ()) -> pd.DataFrame:
+                         gep_type='MCT', add_noise: bool = False, noise_params: tuple = (),
+                         noise_rng=None, sct_noise_seeds=None) -> pd.DataFrame:
         """
         Aggregates single-cell expression to bulk.
         """
@@ -1621,7 +1721,11 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                         # long_tail_noise_non_zero = np.random.random(n_non_zero) * 2
                         # n_zero = np.random.randint(n_non_zero/10, n_non_zero)
                         # long_tail_noise = np.append(long_tail_noise_non_zero, np.zeros(n_zero))
-                        long_tail_noise = np.random.random(size=n_genes)
+                        random = (
+                            np.random if sct_noise_seeds is None
+                            else np.random.RandomState(sct_noise_seeds[str(sample_id)])
+                        )
+                        long_tail_noise = random.random(size=n_genes)
                         # replace the values < 1 with random selected values
                         mask = (current_gene_exp < 1).values.astype(int)
                         current_gene_exp = current_gene_exp + long_tail_noise * mask
@@ -1647,18 +1751,21 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
             single_row_ids = not selected_cell_id['selected_cell_id'].astype(str).str.contains(';', regex=False).any()
             if sc_ds_df is not None and sc_ds_df.index.is_unique and single_row_ids:
+                noise_options = {} if noise_rng is None else {"noise_rng": noise_rng}
                 simulated_exp_df = self._aggregate_eager_bulk(
                     selected_cell_id, cell_frac, sc_ds_df, ct2rna_coefficient,
-                    add_noise, noise_params,
+                    add_noise, noise_params, **noise_options,
                 )
                 return non_log2cpm(simulated_exp_df, sum_exp=1e6).round(3)
             if lazy_sct_reader is not None and single_row_ids:
+                noise_options = {} if noise_rng is None else {"noise_rng": noise_rng}
                 simulated_exp = self._aggregate_lazy_sct_bulk(
                     selected_cell_id=selected_cell_id,
                     cell_frac=cell_frac,
                     ct2rna_coefficient=ct2rna_coefficient,
                     add_noise=add_noise,
                     noise_params=noise_params,
+                    **noise_options,
                 )
             else:
                 # Group by sample to perform aggregation
@@ -1730,7 +1837,11 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
                     # Add Noise
                     if add_noise:
-                        noise = self._sample_noise(n_samples=len(simulated_exp[sample_id]), f=noise_params[0])
+                        noise_options = {} if noise_rng is None else {"random_state": noise_rng}
+                        noise = self._sample_noise(
+                            n_samples=len(simulated_exp[sample_id]),
+                            f=noise_params[0], **noise_options,
+                        )
                         if noise.sum() > noise_params[1]:
                             noise = noise / np.sum(noise) * noise_params[1]
                         simulated_exp[sample_id] += noise
@@ -1746,7 +1857,7 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
     def _aggregate_eager_bulk(
         self, selected_cell_id, cell_frac, source, coefficients,
-        add_noise=False, noise_params=(),
+        add_noise=False, noise_params=(), noise_rng=None,
     ):
         """Gather bounded chunks once, preserving legacy sample/reduction order."""
         groups = selected_cell_id.groupby(level=0).indices
@@ -1794,7 +1905,10 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                                 raise ValueError('Invalid total expression after RNA coefficient weighting.')
                             values = values / total * 1e6
                         if add_noise:
-                            noise = self._sample_noise(n_samples=n_genes, f=noise_params[0])
+                            noise_options = {} if noise_rng is None else {"random_state": noise_rng}
+                            noise = self._sample_noise(
+                                n_samples=n_genes, f=noise_params[0], **noise_options
+                            )
                             if noise.sum() > noise_params[1]:
                                 noise = noise / noise.sum() * noise_params[1]
                             values += noise
@@ -1813,6 +1927,7 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         ct2rna_coefficient: Dict[str, float],
         add_noise: bool = False,
         noise_params: tuple = (),
+        noise_rng=None,
     ) -> Dict[str, pd.Series]:
         if self.sct_dataset_reader is None:
             raise RuntimeError('Lazy SCT reader is not available for aggregation.')
@@ -1865,7 +1980,10 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                 raise ValueError(f'Encountered invalid lazy SCT aggregated expression for sample "{sample_id}".')
             current_series = pd.Series(aggregated, index=gene_index)
             if add_noise:
-                noise = self._sample_noise(n_samples=len(current_series), f=noise_params[0])
+                noise_options = {} if noise_rng is None else {"random_state": noise_rng}
+                noise = self._sample_noise(
+                    n_samples=len(current_series), f=noise_params[0], **noise_options
+                )
                 if noise.sum() > noise_params[1]:
                     noise = noise / np.sum(noise) * noise_params[1]
                 current_series = current_series + noise
@@ -1914,10 +2032,10 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         return sampled_tasks
 
     @staticmethod
-    def _sample_noise(miu=0, s=566.1, f=0.25, n_samples=10000) -> np.ndarray:
+    def _sample_noise(miu=0, s=566.1, f=0.25, n_samples=10000, random_state=None) -> np.ndarray:
         """Generate log-normal noise."""
         sigma = f * np.log2(s)
-        return np.power(2, stats.norm(miu, sigma).rvs(size=n_samples))
+        return np.power(2, stats.norm(miu, sigma).rvs(size=n_samples, random_state=random_state))
 
     def _check_basic_info(self):
         """Validates that requested cell types/datasets exist in the source file."""
@@ -2051,7 +2169,10 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
             ct_rows_kept_indices: list = []
             # Stable per-(cell_type, seed) RNG so repeated runs produce identical draws.
-            seed_offset = (int(self.stratify_seed) ^ hash(str(cell_type)) & 0x7FFFFFFF)
+            label_hash = int.from_bytes(
+                hashlib.sha256(str(cell_type).encode("utf-8")).digest()[:8], "big"
+            )
+            seed_offset = int(self.stratify_seed) ^ label_hash
             rng = np.random.default_rng(seed_offset)
             for ds_id, ds_df in per_ds:
                 ds_df = ds_df.copy()
@@ -2139,14 +2260,50 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         if the generation process broke accidentally,
         generated intermediate result can be used to recovery generation process
         """
+        if getattr(self, "serial_sampling_seed_metadata", None) is not None:
+            artifacts = [
+                self.generated_cell_fraction_fp,
+                self.generated_bulk_gep_csv_fp,
+                self.sampled_sc_cell_id_file_path,
+            ]
+            if any(path.exists() for path in artifacts) and not all(path.exists() for path in artifacts):
+                raise ValueError(
+                    "Incomplete serial simulation artifacts cannot be resumed; "
+                    "use a new dataset name or output location. Existing files were preserved."
+                )
         if self.generated_cell_fraction_fp.exists():
             gen_cell_frac = pd.read_csv(self.generated_cell_fraction_fp, index_col=0)
+            if (
+                getattr(self, "serial_sampling_seed_metadata", None) is not None
+                and gen_cell_frac.index.has_duplicates
+            ):
+                raise ValueError(
+                    "Intermediate cell-fraction samples contain duplicate IDs. "
+                    "Use a new dataset name/output location; artifacts are preserved."
+                )
             gen_cell_frac = gen_cell_frac[~gen_cell_frac.index.duplicated(keep='first')].copy()
             if self.generated_bulk_gep_csv_fp.exists():
                 gen_bulk_gep = pd.read_csv(self.generated_bulk_gep_csv_fp, index_col=0, usecols=[0, 1])
+                if (
+                    getattr(self, "serial_sampling_seed_metadata", None) is not None
+                    and gen_bulk_gep.index.has_duplicates
+                ):
+                    raise ValueError(
+                        "Intermediate expression samples contain duplicate IDs. "
+                        "Use a new dataset name/output location; artifacts are preserved."
+                    )
                 gen_bulk_gep = gen_bulk_gep[~gen_bulk_gep.index.duplicated(keep='first')].copy()
                 common_inx = [i for i in gen_cell_frac.index if i in gen_bulk_gep.index]
                 if common_inx and (len(common_inx) == gen_bulk_gep.shape[0]) and (len(common_inx) == gen_cell_frac.shape[0]):
+                    if getattr(self, "serial_sampling_seed_metadata", None) is not None:
+                        selected_ids = pd.read_csv(
+                            self.sampled_sc_cell_id_file_path, index_col=0, usecols=[0]
+                        ).index.unique()
+                        if set(selected_ids) != set(common_inx):
+                            raise ValueError(
+                                "Intermediate expression and sampled-cell IDs differ. "
+                                "Use a new dataset name/output location; existing files were preserved."
+                            )
                     self.generated_bulk_gep_counter = len(common_inx)
                     if 'seg_random' in gen_cell_frac.iloc[-1].name:
                         n_round = int(gen_cell_frac.iloc[-1].name.split('_')[3])
@@ -2161,7 +2318,10 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                         ref2n_neighbors = pd.read_csv(self.ref_neighbor_counter_fp, index_col=0).to_dict()['0']
                         self.ref_neighbor_counter = ref2n_neighbors.copy()
                 else:
-                    if getattr(self, "filtering_space", None) is not None:
+                    if (
+                        getattr(self, "filtering_space", None) is not None
+                        or getattr(self, "serial_sampling_seed_metadata", None) is not None
+                    ):
                         raise ValueError(
                             "Intermediate expression and cell-fraction samples do not match. "
                             "Use a new dataset name/output location; artifacts are not deleted."

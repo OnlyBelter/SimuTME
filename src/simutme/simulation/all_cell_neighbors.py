@@ -151,7 +151,7 @@ class AllCellNeighborSampler:
         self.stats["query_seconds"] += perf_counter() - started
         return [result[int(anchor)] for anchor in anchors]
 
-    def sample(self, tasks, minimum_n_base=1):
+    def sample(self, tasks, minimum_n_base=1, task_seeds=None):
         results = [None] * len(tasks)
         queries = {}
         for i, task in enumerate(tasks.itertuples(index=False)):
@@ -165,7 +165,11 @@ class AllCellNeighborSampler:
             if len(ids) <= task.n_cell:
                 results[i] = tuple(sorted(ids))
             else:
-                anchor = int(np.random.randint(len(ids)))
+                random = (
+                    np.random if task_seeds is None
+                    else np.random.RandomState(task_seeds[str(tasks.index[i])])
+                )
+                anchor = int(random.randint(len(ids)))
                 if task.n_cell == 1:
                     results[i] = (ids[anchor],)
                 else:

@@ -177,6 +177,19 @@ Select a seed cell and then use its nearest neighbors within the same class to
 construct the SCT profile. This mode is more expensive and may require limiting
 the number of cells per class via `max_cells_per_cell_type`.
 
+Use `sct_sampling_seed` globally or on an SCT dataset to set a nonnegative
+seed for neighbor-anchor and automatic subtype selection. When it is `null`,
+each new SCT dataset receives a fresh automatic seed. The effective seed and
+its source are logged and saved in a `.sampling-seed.json` file beside the SCT
+H5AD. `n_base_seed` remains separate and controls only averaging-depth draws.
+
+An interrupted run reuses its recorded seed. A completed dataset is reused
+without generating another seed. For an older partial dataset without seed
+metadata, use a fresh dataset name or output location; existing files are
+preserved. Different seeds don't guarantee unique profiles.
+For `stratify_by_dataset: "balanced_quota"`, candidate pools now use a stable
+cell-type hash; newly generated pools can differ from older SimuTME runs.
+
 #### `neighbor_sampling_scheme`
 
 This SCT-only option controls how cells are grouped when

@@ -302,7 +302,8 @@ def segment_sampling(n_samples: int,
                      max_value: int = 10000,
                      sample_prefix: str = 'seg',
                      cell_prop_prior: Optional[Dict[str, tuple]] = None,
-                     max_attempts: Optional[int] = None) -> pd.DataFrame:
+                     max_attempts: Optional[int] = None,
+                     rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None) -> pd.DataFrame:
     """
     Generate cell fractions using an iterative 'remainder' approach.
     This creates a distribution where some cell types have large proportions
@@ -319,6 +320,7 @@ def segment_sampling(n_samples: int,
     n_cell_types = len(cell_types)
     valid_samples = []
     attempts = 0
+    random = np.random if rng is None else rng
 
     # We use a loop because of the rejection sampling (cell_prop_prior)
     while len(valid_samples) < n_samples:
@@ -337,7 +339,11 @@ def segment_sampling(n_samples: int,
         for _ in range(n_cell_types - 1):
             if current_max > 1:
                 # Random integer between 0 and current_max
-                _frag = np.random.randint(0, current_max)
+                _frag = (
+                    random.integers(0, current_max)
+                    if isinstance(random, np.random.Generator)
+                    else random.randint(0, current_max)
+                )
                 current_max -= _frag
                 frag_for_one_sample.append(_frag)
             else:
@@ -351,7 +357,7 @@ def segment_sampling(n_samples: int,
         fractions = np.array(frag_for_one_sample) / max_value
 
         # Shuffle to ensure the "first" cell type isn't always the largest
-        np.random.shuffle(fractions)
+        random.shuffle(fractions)
 
         # Map to cell types
         sample_dict = dict(zip(cell_types, fractions))
@@ -459,7 +465,7 @@ def dirichlet_sampling(n_samples: int,
                        cell_types: List[str],
                        alpha: Union[float, Dict[str, float]] = 1.0,
                        sample_prefix: str = 'dirichlet',
-                       rng: Optional[np.random.Generator] = None) -> pd.DataFrame:
+                       rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None) -> pd.DataFrame:
     """
     Generate cell fractions using the Dirichlet distribution.
     This is the mathematically standard way to generate compositional data.
@@ -566,7 +572,7 @@ def generate_cell_fraction(sampling_method: Union[str, List[str]],
                            sample_prefix: str = 'sample',
                            cell_prop_prior: Optional[Dict] = None,
                            dirichlet_alpha: Optional[Union[float, Dict[str, float]]] = None,
-                           rng: Optional[np.random.Generator] = None,
+                           rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None,
                            max_segment_sampling_attempts: Optional[int] = None) -> pd.DataFrame:
     """
     Generate cell proportions for simulated bulk GEPs using various sampling strategies.
@@ -585,7 +591,7 @@ def generate_cell_fraction(sampling_method: Union[str, List[str]],
     :param sample_prefix: The prefix for the sample indices in the returned DataFrame.
     :param cell_prop_prior: (Optional) A dictionary defining prior proportions for specific cell types.
         Only used by the 'segment' method.
-    :param rng: (Optional) Generator used by the 'dirichlet' method.
+    :param rng: Optional random state for segment or Dirichlet sampling.
 
     :return: pd.DataFrame
         A DataFrame where rows are samples and columns are cell types.
@@ -642,7 +648,8 @@ def generate_cell_fraction(sampling_method: Union[str, List[str]],
                                   sample_prefix=current_prefix,
                                   cell_types=cell_type_with_subtype,
                                   cell_prop_prior=cell_prop_prior,
-                                  max_attempts=max_segment_sampling_attempts)
+                                  max_attempts=max_segment_sampling_attempts,
+                                  rng=rng)
 
         elif method == 'seg_random':
             df = seg_random_sampling(n_samples=n_count,

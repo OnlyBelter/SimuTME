@@ -117,6 +117,8 @@ parameters:
   comparison_pca_threads: 4  # Native numerical threads during comparison PCA postprocessing
   n_base: 30
   n_base_seed: 42  # Seed for reproducible per-profile n_base draws
+  sct_sampling_seed: null  # null records a fresh seed for each new SCT neighbor dataset
+  mixed_serial_seed: null  # null records a fresh seed for each new serial Mixed dataset
   sorted_bulk_cell_type_col: "Tumor_model_annot"  # Optional: cell-type column in sorted_bulk_annot_file_path
   sorted_bulk_imputation_eps: 1.0e-8  # Optional: zero threshold for sparsity and imputation
   sorted_bulk_imputation_seed: 123  # Optional: random seed for diagnostic sampling during sorted-bulk-guided SCT imputation

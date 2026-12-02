@@ -404,6 +404,29 @@ Dataset-local diagnostic outputs under:
 The plots use the fraction table of accepted samples after GEP filtering.
 Gene filtering or PCA visualization alone does not enable all-cell-type plots.
 
+## Serial sampling seeds
+
+For a new full Mixed dataset using the serial engine, `mixed_serial_seed`
+controls separate streams for segment proportions and SCT-profile selection.
+It also seeds candidate subgroup selection and optional aggregation noise.
+Set it globally or on a Mixed dataset to a nonnegative integer for
+reproducible draws, or leave it `null` to generate a fresh seed automatically
+for each new dataset.
+
+The effective seed and its source are logged, saved in a
+`.sampling-seed.json` file beside the generated H5AD, and included in
+`mixed_dataset_summary.json`. An interrupted run reuses its recorded seed;
+completed datasets retain the existing output-reuse behavior. If an older
+partial dataset has no seed metadata, use a fresh dataset name or output
+location. Existing files aren't deleted.
+
+`dirichlet_sampling_seed` independently controls Dirichlet fractions and
+retains its existing global or dataset-level setting. A fixed Dirichlet seed
+can therefore repeat the same fraction sequence even when `mixed_serial_seed`
+changes. When it is `null`, serial Dirichlet fractions use NumPy's global
+random state; full interrupted-run reproducibility is not guaranteed. The new
+serial seed does not change the parallel engine or statistics-only runs.
+
 ## Parallel candidate generation
 
 The optional CPU engine processes independent Mixed candidate batches in
@@ -412,7 +435,7 @@ parallel. It supports segment or Dirichlet cell-proportion sampling with
 Fraction sampling is a distinct batch stage; generated fractions determine the
 per-cell-type SCT sampling counts, after which all methods share the same
 aggregation and filtering path. The default `mixed_candidate_workers: 0`
-retains the existing serial workflow, including its loading mode. To enable
+uses the serial workflow, including its loading mode. To enable
 parallel generation for one dataset, add a worker count and seed to that
 dataset:
 

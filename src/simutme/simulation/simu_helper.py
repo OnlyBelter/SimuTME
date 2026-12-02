@@ -83,6 +83,7 @@ def sample_with_neighbors(
         minimum_n_base: int = 1,
         sc_dataset: str = 'merged_sc_dataset',
         neighbor_sampling_scheme: str = NeighborSamplingScheme.SINGLE_ANCHOR,
+        task_seeds: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[str, ...]]:
     """Sample cells using nearest neighbor method."""
     sampling_tasks = [
@@ -97,6 +98,9 @@ def sample_with_neighbors(
         }
         for _, row in sampled_cell_ids.iterrows()
     ]
+    if task_seeds is not None:
+        for task, sample_id in zip(sampling_tasks, sampled_cell_ids.index):
+            task["random_seed"] = task_seeds[str(sample_id)]
 
     results = parallel_sample_with_nearest_neighbors(
         obs_df=obs_df,
@@ -113,10 +117,12 @@ def sample_random(
         sep_by_patient: bool,
         sc_dataset: str,
         minimum_n_base: int,
-        n_threads: int
+        n_threads: int,
+        rng=None,
 ) -> List[Tuple[str, ...]]:
     """Sample cells randomly."""
     if not sep_by_patient:
+        random = np.random if rng is None else rng
         pools = {}
         results = []
         source_ids = obs_df.index.to_numpy()
@@ -136,7 +142,7 @@ def sample_random(
             class_pools = pools[row.class_by]
             if (sc_dataset == DatasetType.SCT and cell_type == 'Cancer Cells'
                     and 'Epithelial Cells' in class_pools and 'Glioma Cells' in class_pools):
-                cell_type = 'Glioma Cells' if np.random.random() <= 0.1 else 'Epithelial Cells'
+                cell_type = 'Glioma Cells' if random.random() <= 0.1 else 'Epithelial Cells'
             available = class_pools.get(cell_type, np.array([], dtype=object))
             if len(available) < minimum_n_base:
                 raise ValueError(
@@ -146,9 +152,14 @@ def sample_random(
             if len(available) <= row.n_cell:
                 chosen = available
             elif row.n_cell == 1:
-                chosen = available[np.random.randint(len(available), size=1)]
+                index = (
+                    random.integers(len(available), size=1)
+                    if isinstance(random, np.random.Generator)
+                    else random.randint(len(available), size=1)
+                )
+                chosen = available[index]
             else:
-                chosen = available[np.random.choice(len(available), row.n_cell, replace=False)]
+                chosen = available[random.choice(len(available), row.n_cell, replace=False)]
             results.append(tuple(sorted(chosen)))
         return results
 

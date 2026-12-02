@@ -39,6 +39,7 @@ class SampleTaskArgs:
     minimum_n_base: int = 1
     glioma_epi_ratio: float = 0.1
     neighbor_sampling_scheme: str = 'single_anchor'
+    random_seed: Optional[List[int]] = None
 
     def to_tuple(self) -> tuple:
         """Convert to tuple for multiprocessing."""
@@ -52,6 +53,7 @@ class SampleTaskArgs:
             self.minimum_n_base,
             self.glioma_epi_ratio,
             self.neighbor_sampling_scheme,
+            self.random_seed,
         )
 
     @classmethod
@@ -67,6 +69,7 @@ class SampleTaskArgs:
             minimum_n_base=args[6],
             glioma_epi_ratio=args[7],
             neighbor_sampling_scheme=args[8],
+            random_seed=args[9] if len(args) > 9 else None,
         )
 
     @classmethod
@@ -82,6 +85,7 @@ class SampleTaskArgs:
             minimum_n_base=d.get('minimum_n_base', 1),
             glioma_epi_ratio=d.get('glioma_epi_ratio', 0.1),
             neighbor_sampling_scheme=d.get('neighbor_sampling_scheme', 'single_anchor'),
+            random_seed=d.get('random_seed'),
         )
 
 
@@ -464,6 +468,8 @@ def worker_sample(args: tuple) -> Union[Tuple[str, ...], Tuple[Tuple[str, ...], 
         )
 
     task = SampleTaskArgs.from_tuple(args)
+    if task.random_seed is not None:
+        np.random.seed(np.asarray(task.random_seed, dtype=np.uint32))
 
     resolved_cell_type, resolved_class_by = resolve_sampling_class(
         _worker_data.obs_df,

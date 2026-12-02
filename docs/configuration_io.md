@@ -105,6 +105,18 @@ These parameters affect shared simulation behavior across workflows.
   Nonnegative seed for uniform per-profile draws from `n_base_values`. Defaults
   to `42`; an SCT dataset can override it.
 
+- `sct_sampling_seed`
+  Optional nonnegative seed for new SCT `n_neighbors` sampling. If `null`,
+  SimuTME records a fresh automatic seed. An SCT dataset can override this
+  value. This setting is separate from `n_base_seed`.
+
+- `mixed_serial_seed`
+  Optional nonnegative seed for serial full Mixed simulations. If `null`,
+  SimuTME records a fresh automatic seed. An individual Mixed dataset can
+  override this value. It controls segment proportions and SCT-profile
+  selection through separate streams; it doesn't replace an explicit
+  `dirichlet_sampling_seed`.
+
 - `datasets.<SCT dataset>.n_base_values`
   Optional nonempty list of distinct positive integers. SimuTME draws one value
   independently for each SCT GEP. A dataset cannot set both `n_base` and
