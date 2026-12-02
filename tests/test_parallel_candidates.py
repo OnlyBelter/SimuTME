@@ -570,7 +570,8 @@ def test_serial_capped_generation_skips_filled_types_and_handles_empty_batch(
     )
     selections = []
 
-    def filter_batch(expression, batch_id=None, cancer_type=None):
+    def filter_batch(expression, batch_id=None, subgroup_seed=None, cancer_type=None):
+        assert isinstance(subgroup_seed, int)
         assert generator.gep_retained_n_samples_by_cancer_type[cancer_type] < 6
         selections.append(cancer_type)
         config.filtering_space.last_batch_cancer_type = cancer_type
