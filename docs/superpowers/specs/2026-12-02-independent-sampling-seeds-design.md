@@ -30,8 +30,7 @@ values.
 
 Derive distinct, versioned random streams from the applicable master seed:
 
-- SCT neighbor selection, including anchor, subtype, and other choices made as
-  part of neighbor sampling.
+- SCT neighbor selection, including anchor, subtype, and other choices made as part of neighbor sampling.
 - Serial Mixed segment proportions.
 - Serial Mixed selection of SCT GEPs.
 
