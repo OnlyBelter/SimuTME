@@ -9,9 +9,22 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from simutme.config import DEFAULT_CORE_MARKER_GENE_LIST
 import simutme.workflow as workflow
 from simutme.simulation.filtering import normalize_selected, reference_variance_mask
 from tests.test_correlation_first_filtering import workflow_case, gep_params
+
+
+def test_core_marker_config_is_opt_in_and_example_enables_it(workflow_case):
+    config, _, _, _ = workflow_case
+    example_config = workflow.SimuConfig.from_yaml(
+        str(Path(__file__).resolve().parents[1] / "src" / "config_example.yaml")
+    )
+
+    assert config.always_keep_core_marker_genes is False
+    assert example_config.always_keep_core_marker_genes is True
+    assert len(DEFAULT_CORE_MARKER_GENE_LIST) == 37
+    assert len(set(DEFAULT_CORE_MARKER_GENE_LIST)) == 37
 
 
 @pytest.mark.parametrize("threshold", [True, -1, np.nan, np.inf, "1"])
@@ -69,6 +82,67 @@ def test_reference_variance_uses_the_selected_reference_cohort(workflow_case):
     assert space.genes == ["a", "b"]
     assert space.reference_variance_metadata["reference_variance_scope"] == "reference"
     assert space.reference_variance_metadata["reference_variance_n_samples"] == 3
+
+
+def test_always_keep_core_markers_bypass_gene_filters_and_warn_when_missing(
+    workflow_case, tmp_path, monkeypatch, caplog,
+):
+    config, params, _, _ = workflow_case
+    config.always_keep_core_marker_genes = True
+    config.gene_filtering_reference_variance_threshold = 1.0
+    marker_genes = ("unused", "missing")
+    monkeypatch.setattr(workflow, "DEFAULT_CORE_MARKER_GENE_LIST", marker_genes)
+    caplog.set_level("WARNING")
+
+    supplied_genes = tmp_path / "supplied_genes.csv"
+    pd.DataFrame({"gene_name": ["a"]}).to_csv(supplied_genes, index=False)
+    params["gene_filtering_high_corr_gene_file"] = str(supplied_genes)
+    gene = workflow._resolve_gene_filtering_params("target", params, config)
+
+    space = workflow._prepare_fixed_gene_filter(
+        "target",
+        params["sct_reference"]["file_path"],
+        ["CT1", "CT2"],
+        gep_params(
+            enabled=False,
+            reference_file=str(config.tcga_merged_tpm_file_path),
+        ),
+        gene,
+        config,
+        tmp_path / "always_keep_markers",
+    )
+
+    assert space.genes == ["a", "unused"]
+    assert space.filtering_genes == ["a"]
+    assert not space.reference_variance_table.loc["unused", "variance_pass"]
+    assert space.reference_variance_table.loc["unused", "selected_in_G"]
+    assert space.identity["always_keep_core_marker_genes"] == {
+        "requested": ["unused", "missing"],
+        "available": ["unused"],
+    }
+    assert "missing" in caplog.text
+
+    monkeypatch.setattr(workflow, "DEFAULT_CORE_MARKER_GENE_LIST", ("a",))
+    selected_marker_gene = workflow._resolve_gene_filtering_params(
+        "target", params, config
+    )
+    selected_marker_space = workflow._prepare_fixed_gene_filter(
+        "target",
+        params["sct_reference"]["file_path"],
+        ["CT1", "CT2"],
+        gep_params(
+            enabled=False,
+            reference_file=str(config.tcga_merged_tpm_file_path),
+        ),
+        selected_marker_gene,
+        config,
+        tmp_path / "selected_markers",
+    )
+    assert selected_marker_space.genes == ["a"]
+    assert selected_marker_space.identity["always_keep_core_marker_genes"] == {
+        "requested": ["a"],
+        "available": ["a"],
+    }
 
 
 def test_pca_loading_export_order_and_values(tmp_path):

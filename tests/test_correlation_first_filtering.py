@@ -317,6 +317,75 @@ def test_supplied_list_precedence_and_shared_universe():
     assert select_fixed_genes(["b", "a", "c"], ["a", "b"], ["CT1"])[0] == genes
 
 
+def test_output_only_marker_genes_do_not_change_gep_acceptance(tmp_path):
+    reference = pd.DataFrame(
+        {"a": [1.0, 1.0, 1.0], "marker": [1.0, 2.0, 3.0]},
+        index=["r1", "r2", "r3"],
+    )
+    filtering_params = gep_params(
+        filtering_method="mean_gep",
+        filtering_in_pca_space=False,
+        norm_ord=2,
+        gep_filtering_quantile=(None, 0.5),
+    )
+    original_space = FixedGeneFilter(
+        ["a"],
+        reference,
+        tmp_path / "reference.csv",
+        None,
+        filtering_params,
+        tmp_path / "original",
+        2,
+        1,
+    )
+    marker_space = FixedGeneFilter(
+        ["a", "marker"],
+        reference,
+        tmp_path / "reference.csv",
+        None,
+        gep_params(
+            filtering_method="mean_gep",
+            filtering_in_pca_space=False,
+            norm_ord=2,
+            gep_filtering_quantile=(None, 0.5),
+        ),
+        tmp_path / "with-marker",
+        2,
+        1,
+        filtering_genes=["a"],
+    )
+    simulated = pd.DataFrame(
+        {"a": [1.0, 1.0, 1.0], "marker": [1.0, 20.0, 1000.0]},
+        index=["s1", "s2", "s3"],
+    )
+
+    original_output = original_space.filter(simulated)
+    marker_output = marker_space.filter(simulated)
+
+    all_genes_space = FixedGeneFilter(
+        ["a", "marker"],
+        reference,
+        tmp_path / "reference.csv",
+        None,
+        gep_params(
+            filtering_method="mean_gep",
+            filtering_in_pca_space=False,
+            norm_ord=2,
+            gep_filtering_quantile=(None, 0.5),
+        ),
+        tmp_path / "all-genes",
+        2,
+        2,
+    )
+    all_genes_output = all_genes_space.filter(simulated)
+
+    assert marker_output.index.tolist() == original_output.index.tolist()
+    assert marker_space.filtering_genes == ["a"]
+    assert marker_output.columns.tolist() == ["a", "marker"]
+    np.testing.assert_allclose(marker_output.sum(axis=1), 1_000_000.0)
+    assert all_genes_output.index.tolist() != original_output.index.tolist()
+
+
 def test_normalization_aligns_orders_and_sums_to_one_million():
     expression = pd.DataFrame({"b": [30.0, 20.0], "a": [10.0, 20.0], "c": [999.0, 999.0]})
     result = normalize_selected(expression, ["a", "b"])

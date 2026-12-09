@@ -73,6 +73,8 @@ def _make_gene_params(**overrides):
         "pca_n_components": 2,
         "pca_figsize": (5.0, 5.0),
         "n_sample_for_pca": None,
+        "always_keep_core_marker_genes": False,
+        "core_marker_genes": (),
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -187,6 +189,51 @@ def test_combined_mode_writes_separate_renormalized_h5ad_and_summary(tmp_path):
     assert generation["total_cell_number"] == 1
     assert generation["configured_total_cell_number"] == 100
     assert space.identity["generation"]["total_cell_number"] == 100
+
+
+def test_post_gep_quantile_filter_preserves_always_keep_core_markers(
+    tmp_path, monkeypatch,
+):
+    space = _make_filtering_space(tmp_path)
+    generated_file = tmp_path / "accepted_mixed.h5ad"
+    _write_primary_h5ad(
+        generated_file,
+        np.array(
+            [
+                [200_000.0, 400_000.0, 400_000.0],
+                [200_000.0, 300_000.0, 500_000.0],
+                [200_000.0, 500_000.0, 300_000.0],
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        workflow,
+        "get_gene_list_filtered_by_quantile_range",
+        lambda **kwargs: ["g1"],
+    )
+
+    outputs = workflow._postprocess_fixed_gene_filter(
+        "Target",
+        generated_file,
+        _make_gene_params(
+            always_keep_core_marker_genes=True,
+            core_marker_genes=("g3",),
+        ),
+        space,
+    )
+
+    assert pd.read_csv(outputs["gene_list_file"])["gene_name"].tolist() == [
+        "g1",
+        "g3",
+    ]
+    filtered = ad.read_h5ad(outputs["filtered_bulk_gep_file"])
+    assert filtered.var_names.tolist() == ["g1", "g3"]
+    metadata = json.loads(
+        Path(outputs["filtered_bulk_gep_file"])
+        .with_suffix(".metadata.json")
+        .read_text()
+    )
+    assert metadata["identity"]["protected_core_marker_genes"] == ["g3"]
 
 
 @pytest.mark.parametrize("expression", [1.0, 3.0])

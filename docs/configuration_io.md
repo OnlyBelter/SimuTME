@@ -224,6 +224,7 @@ Dataset-level Mixed fields can override them.
 #### Gene-level filtering and PCA comparison defaults
 
 - `gene_filtering_enabled_default`
+- `always_keep_core_marker_genes`
 - `gene_filtering_type`
 - `calculate_gene_cell_prop_correlation`
 - `gene_filtering_correlation_reference_dataset`
@@ -334,11 +335,23 @@ An explicit `gene_filtering_high_corr_gene_file` or
 Gene selection runs before target generation, using only output cell types.
 The selected list G is intersected with SCT and reference genes, persisted
 in a deterministic order, and reused for normalization, profile checks,
-PCA, and export. Each profile is normalized over G to 1,000,000 before
-`log2(TPM + 1)` transformation. When GEP filtering is enabled,
+PCA, and export by default. Each profile is normalized over G to 1,000,000
+before `log2(TPM + 1)` transformation. When GEP filtering is enabled,
 `paths.gep_filtering_reference_file` and `filtering_ref_types` define the
 reference space. Otherwise, SimuTME uses `paths.gene_filtering_reference_file`.
 Both paths default to `paths.tcga_merged_tpm_file_path`.
+
+`always_keep_core_marker_genes` defaults to `false` and can be set globally
+under `parameters` or overridden for an individual Mixed dataset. When true
+and `gene_filtering` is enabled, available shared core markers are added to the
+output gene set after reference-variance and correlation or supplied-list
+selection. A marker must occur in both the SCT reference and the resolved
+gene-filtering reference. These markers stay outside the GEP-filtering feature
+set, so they don't affect profile acceptance. In
+`high_corr_gene_and_quantile_range` mode, preserved markers also remain in the
+filtered output even if they fail the post-GEP gene-quantile criterion.
+SimuTME logs unavailable markers and records requested and available markers
+in filtering metadata.
 
 Use `gene_filtering_type: high_corr_gene` for correlation-only gene
 selection. To also remove genes after GEP-level sample filtering, use

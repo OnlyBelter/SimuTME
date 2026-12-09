@@ -19,8 +19,11 @@ ground-truth cell fractions.
    then resolve and persist the fixed gene list G before target generation.
 5. Generate cell-type proportions and sample SCT profiles.
 6. Compose bulk GEPs in the original linear expression space.
-7. Subset reference and simulated profiles to G and normalize each row to
-   1,000,000 in linear TPM.
+7. Subset reference and simulated profiles to the configured GEP-filtering
+   feature set and normalize each row to 1,000,000 in linear TPM. If
+   `always_keep_core_marker_genes` is enabled, the output gene set also
+   includes available shared core markers; these markers do not enter the
+   GEP-filtering feature set.
 8. Optionally reject profiles by gene ranges and the configured
    reference-based GEP filtering method.
 9. Save output expression on G as `log2(TPM + 1)` with matching cell-fraction
@@ -118,6 +121,7 @@ timings.
 ### Common optional dataset-level fields
 
 - `filtering_ref_types`
+- `always_keep_core_marker_genes`
 - `cell_prop_prior`
 - `filtering_in_pca_space`
 - `gep_filtering_method`
@@ -597,13 +601,26 @@ with the same configuration to resume; the summary indicates an in-progress
 rebuild until all requested outputs are complete. Run only one process for a
 given dataset at a time; the rebuild journal is not a concurrency lock.
 
-The fixed list G is shared by normalization, optional per-gene range checks,
-reference-only GEP-filtering PCA, and accepted-profile export. With
-`gene_filtering: false` and `gep_filtering: true`, G starts from the common
-reference/SCT gene universe and is narrowed by reference-variance screening
-when that threshold is configured. With GEP filtering disabled and gene
-filtering enabled, all generated profiles are normalized and exported on G
-without profile rejection.
+By default, the fixed list G is shared by normalization, optional per-gene
+range checks, reference-only GEP-filtering PCA, and accepted-profile export.
+With `gene_filtering: false` and `gep_filtering: true`, G starts from the
+common reference/SCT gene universe and is narrowed by reference-variance
+screening when that threshold is configured. With GEP filtering disabled and
+gene filtering enabled, all generated profiles are normalized and exported on
+G without profile rejection.
+
+Set `always_keep_core_marker_genes: true` globally under `parameters` or on an
+individual Mixed dataset to preserve available shared core markers in its
+output gene set when `gene_filtering` is enabled. The option defaults to
+`false` when omitted. A marker must occur in both the SCT reference and the
+resolved gene-filtering reference. Preserved markers are added after
+reference-variance and correlation or supplied-list selection. They remain
+outside the GEP-filtering feature set, so they do not change gene-range,
+distance, or PCA-based profile acceptance. In
+`high_corr_gene_and_quantile_range` mode, preserved markers that occur in the
+output gene set also remain in the filtered output even when they fail the
+post-GEP gene-quantile criterion. SimuTME logs unavailable markers and records
+the requested and available markers in filtering metadata.
 
 `gep_filtering` gates profile rejection. `gep_filtering_by_gene_range`
 enables the range acceptance check; it does not remove genes. The supported

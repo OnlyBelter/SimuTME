@@ -192,11 +192,29 @@ class FixedGeneFilter:
 
     def __init__(self, genes, reference_linear, reference_file, reference_subset,
                  gep_params, result_dir, generation_n_genes, shared_n_genes,
-                 correlation_file=None, reference_cancer_types=None, dataset_name=None):
+                 correlation_file=None, reference_cancer_types=None, dataset_name=None,
+                 filtering_genes=None):
         self.genes = list(genes)
+        self.filtering_genes = list(
+            self.genes if filtering_genes is None else filtering_genes
+        )
+        validate_gene_labels(self.genes, "Output gene list")
+        validate_gene_labels(self.filtering_genes, "GEP-filtering gene list")
+        if not set(self.filtering_genes).issubset(self.genes):
+            raise ValueError("GEP-filtering genes must be included in the output gene list.")
         self.reference_file = Path(reference_file)
-        self.reference_linear = normalize_selected(reference_linear, self.genes, "Reference")
+        self.reference_linear = normalize_selected(
+            reference_linear, self.filtering_genes, "Reference"
+        )
         self.reference_log = np.log2(self.reference_linear + 1)
+        if self.filtering_genes == self.genes:
+            self.output_reference_linear = self.reference_linear
+            self.output_reference_log = self.reference_log
+        else:
+            self.output_reference_linear = normalize_selected(
+                reference_linear, self.genes, "Output reference"
+            )
+            self.output_reference_log = np.log2(self.output_reference_linear + 1)
         self.reference_log_memmap = None
         self.gep = gep_params
         self.reference_sample_count = len(self.reference_log)
@@ -329,7 +347,7 @@ class FixedGeneFilter:
                     else 2
                 )
                 sample_count = min(subgroup_cap, len(indices))
-                maximum_components = min(sample_count, len(self.genes))
+                maximum_components = min(sample_count, len(self.filtering_genes))
                 if sample_count < minimum_samples or (
                     isinstance(component_target, (int, np.integer))
                     and component_target > maximum_components
@@ -346,12 +364,13 @@ class FixedGeneFilter:
         self.generation_n_genes = int(generation_n_genes)
         self.shared_n_genes = int(shared_n_genes)
         self.gene_hash = identity_hash(self.genes)
+        self.filtering_gene_hash = identity_hash(self.filtering_genes)
         reference_hash = hashlib.sha256(
             pd.util.hash_pandas_object(self.reference_log, index=True).values.tobytes()
         ).hexdigest()
         self.pca_identity = {
             "workflow_version": self.workflow_version,
-            "gene_list_hash": self.gene_hash,
+            "gene_list_hash": self.filtering_gene_hash,
             "normalization_version": NORMALIZATION_VERSION,
             "reference_file": str(Path(reference_file).resolve()),
             "reference_hash": reference_hash,
@@ -380,6 +399,8 @@ class FixedGeneFilter:
                 else "full-reference"
             ),
         }
+        if self.filtering_genes != self.genes:
+            self.identity["output_gene_list_hash"] = self.gene_hash
         if self.reference_cancer_type_hash is not None:
             self.identity.update(
                 reference_cancer_type_count=len(self.reference_cancer_type_groups),
@@ -459,8 +480,8 @@ class FixedGeneFilter:
             if not self.model_path.exists():
                 raise ValueError("PCA model is missing. Use a new dataset name/output location.")
             self.pca = load(self.model_path)
-            if (getattr(self.pca, "filtering_genes_", None) != self.genes
-                    or self.pca.n_features_in_ != len(self.genes)):
+            if (getattr(self.pca, "filtering_genes_", None) != self.filtering_genes
+                    or self.pca.n_features_in_ != len(self.filtering_genes)):
                 raise ValueError("Stored PCA gene order differs from G. Use a new dataset name/output location.")
 
     def _prepare_pca(self):
@@ -471,7 +492,7 @@ class FixedGeneFilter:
         if self.pca is None:
             self.pca = PCA(n_components=self.full_reference_pca_target, svd_solver="full", random_state=42)
             self.pca.fit(self.reference_log.to_numpy(dtype=np.float64))
-            self.pca.filtering_genes_ = self.genes
+            self.pca.filtering_genes_ = self.filtering_genes
             if self.persist_pca:
                 self.result_dir.mkdir(parents=True, exist_ok=True)
                 dump(self.pca, self.model_path)
@@ -686,10 +707,18 @@ class FixedGeneFilter:
                     self.last_batch_cancer_type, settings["n_subgroup"],
                     settings["gep_pca_n_components"],
                 )
-        normalized = normalize_selected(simulated_linear, self.genes, "Simulated profiles")
+        normalized = normalize_selected(
+            simulated_linear, self.filtering_genes, "Simulated profiles for GEP filtering"
+        )
+        row_positions = np.arange(len(normalized))
+
+        def _output_profiles(positions):
+            output = simulated_linear.iloc[positions].loc[:, self.genes]
+            return normalize_selected(output, self.genes, "Output simulated profiles")
+
         if normalized.empty or not self.gep.enabled:
             self._batch_subgroup_sampler = None
-            return normalized
+            return _output_profiles(row_positions)
         if self.gep.filtering_by_gene_range:
             range_values = np.log2(normalized + 1)
             range_bounds = self.prepare_range_reference()
@@ -700,11 +729,12 @@ class FixedGeneFilter:
             self.range_input += len(normalized)
             self.range_kept += int(mask.sum())
             logger.info("Gene-range acceptance: %d/%d profiles on %d genes.",
-                        mask.sum(), len(mask), len(self.genes))
-            normalized = normalized.loc[mask]
+                        mask.sum(), len(mask), len(self.filtering_genes))
+            row_positions = row_positions[mask.to_numpy(dtype=bool)]
+            normalized = normalized.iloc[mask.to_numpy(dtype=bool)]
         if normalized.empty:
             self._batch_subgroup_sampler = None
-            return normalized
+            return _output_profiles(row_positions)
         if self.gep.filtering_method == "mgep":
             simulated_distances = self.distance_from_normalized(normalized)
             mask = simulated_distances <= self.mgep_cutoff
@@ -717,7 +747,7 @@ class FixedGeneFilter:
                 mask.sum(),
                 len(mask),
             )
-            return normalized.loc[mask].copy()
+            return _output_profiles(row_positions[np.asarray(mask, dtype=bool)])
         if self.uses_subgroup_reference:
             self.prepare_batch_reference(batch_id=batch_id, seed=subgroup_seed)
         try:
@@ -732,7 +762,7 @@ class FixedGeneFilter:
             logger.info("%s-distance acceptance: %d/%d profiles.",
                         "PC" if self.gep.filtering_in_pca_space else "Log-expression",
                         mask.sum(), len(mask))
-            return normalized.loc[mask].copy()
+            return _output_profiles(row_positions[np.asarray(mask, dtype=bool)])
         finally:
             self.clear_batch_reference()
 

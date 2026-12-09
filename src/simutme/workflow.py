@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Any, Literal, Optional
 from threadpoolctl import threadpool_limits
 
+from .config import DEFAULT_CORE_MARKER_GENE_LIST
 from .utility import do_pca_analysis, plot_pca, safe_pca_transform
 from .utility import cal_corr_gene_exp_with_cell_frac
 # Assuming these are existing imports in your project
@@ -468,6 +469,7 @@ class SimuConfig:
     gep_norm_ord: int = 1
     n_subgroup: int | None = None
     gene_filtering_enabled_default: bool = False
+    always_keep_core_marker_genes: bool = False
     gene_filtering_reference_file: Path | None = None
     gene_filtering_type: str | None = None
     gene_filtering_quantile_range: List[float] | None = None
@@ -558,6 +560,10 @@ class SimuConfig:
     def __post_init__(self):
         if self.simu_mode not in ("full_simulation", "simulation_for_stat"):
             raise ValueError('simu_mode must be "full_simulation" or "simulation_for_stat".')
+        if not isinstance(self.always_keep_core_marker_genes, bool):
+            raise ValueError(
+                '"parameters.always_keep_core_marker_genes" must be a boolean.'
+            )
         if self.n_subgroup is not None and (
             isinstance(self.n_subgroup, bool)
             or not isinstance(self.n_subgroup, (int, np.integer))
@@ -703,6 +709,8 @@ class ResolvedGeneFilteringParams:
     incremental_pca_batch_size: int = 5000
     comparison_pca_solver: str = "auto"
     comparison_pca_threads: int = 4
+    always_keep_core_marker_genes: bool = False
+    core_marker_genes: Tuple[str, ...] = ()
 
 
 def _resolve_optional_path_value(value: Any) -> str | None:
@@ -1184,6 +1192,19 @@ def _resolve_gene_filtering_params(
         or comparison_pca_threads < 1
     ):
         raise ValueError('"comparison_pca_threads" must be a positive integer.')
+    always_keep_core_marker_genes = _resolve_dataset_override(
+        params,
+        config,
+        "always_keep_core_marker_genes",
+        getattr(config, "always_keep_core_marker_genes", False),
+    )
+    if not isinstance(always_keep_core_marker_genes, bool):
+        raise ValueError('"always_keep_core_marker_genes" must be a boolean.')
+    core_marker_genes = (
+        DEFAULT_CORE_MARKER_GENE_LIST
+        if enabled and always_keep_core_marker_genes
+        else ()
+    )
     resolved = ResolvedGeneFilteringParams(
         enabled=enabled,
         reference_file=_resolve_optional_path_value(
@@ -1219,6 +1240,8 @@ def _resolve_gene_filtering_params(
         comparison_pca_threads=comparison_pca_threads,
         correlation_reference_dataset=correlation_reference_dataset or None,
         reference_variance_threshold=variance_threshold,
+        always_keep_core_marker_genes=always_keep_core_marker_genes,
+        core_marker_genes=core_marker_genes,
     )
     if len(resolved.pca_figsize) != 2:
         raise ValueError('"gene_filtering_pca_figsize" must contain exactly two values.')
@@ -2309,11 +2332,11 @@ def _save_gep_distance_distribution(
     from scipy.sparse import issparse
 
     if batch_size is None:
-        batch_size = _distance_plot_batch_size(len(filtering_space.genes))
+        batch_size = _distance_plot_batch_size(len(filtering_space.filtering_genes))
     logging.info(
         "GEP distance-distribution batch size: %d profiles across %d genes.",
         batch_size,
-        len(filtering_space.genes),
+        len(filtering_space.filtering_genes),
     )
     reference_distances = filtering_space.prepare_distance_reference()
     bulk = ad.read_h5ad(generated_file, backed="r")
@@ -2333,9 +2356,12 @@ def _save_gep_distance_distribution(
             if not np.isfinite(values).all() or (values < 0).any():
                 raise ValueError("Accepted artifact contains negative or non-finite log expression.")
             linear = np.expm1(values * np.log(2))
+            output_profiles = pd.DataFrame(
+                linear, columns=filtering_space.genes
+            ).loc[:, filtering_space.filtering_genes]
             normalized = normalize_selected(
-                pd.DataFrame(linear, columns=filtering_space.genes),
-                filtering_space.genes,
+                output_profiles,
+                filtering_space.filtering_genes,
                 "Accepted profiles",
             )
             simulated_distances[start:stop] = filtering_space.distance_from_normalized(normalized)
@@ -2959,8 +2985,8 @@ def _post_gep_gene_quantile_filter(
         raise ValueError("Post-GEP gene quantile filtering requires accepted samples.")
     if bulk.obs_names.has_duplicates:
         raise ValueError("Accepted Mixed artifact contains duplicate sample IDs.")
-    if filtering_space.reference_log.columns.tolist() != filtering_space.genes:
-        raise ValueError("TCGA reference gene order differs from the fixed gene list G.")
+    if filtering_space.output_reference_log.columns.tolist() != filtering_space.genes:
+        raise ValueError("TCGA reference gene order differs from the output gene list.")
 
     bulk_values = bulk.X.toarray() if issparse(bulk.X) else np.asarray(bulk.X)
     bulk_log = pd.DataFrame(
@@ -2974,12 +3000,18 @@ def _post_gep_gene_quantile_filter(
     bulk_for_quantiles = bulk_log if len(bulk_log) > 1 else bulk_log.iloc[0]
     passing_genes = get_gene_list_filtered_by_quantile_range(
         bulk_exp=bulk_for_quantiles,
-        tcga_exp=filtering_space.reference_log,
+        tcga_exp=filtering_space.output_reference_log,
         quantile_range=gene_params.quantile_range,
         q_col_name=gene_params.q_col_name,
     )
     passing = set(passing_genes)
-    final_genes = [gene for gene in filtering_space.genes if gene in passing]
+    protected_core_markers = set(
+        getattr(gene_params, "core_marker_genes", ()) or ()
+    ).intersection(filtering_space.genes)
+    final_genes = [
+        gene for gene in filtering_space.genes
+        if gene in passing or gene in protected_core_markers
+    ]
     if not final_genes:
         if _post_gep_rebuild_marker_path(filtering_space.result_dir).exists():
             raise ValueError(
@@ -3009,6 +3041,10 @@ def _post_gep_gene_quantile_filter(
         "gene_filtering_type": gene_params.filtering_type,
         "gene_filtering_quantile_range": list(gene_params.quantile_range),
         "gene_filtering_quantile_columns": list(gene_params.q_col_name),
+        "always_keep_core_marker_genes": bool(
+            getattr(gene_params, "always_keep_core_marker_genes", False)
+        ),
+        "protected_core_marker_genes": sorted(protected_core_markers),
         "accepted_bulk_file": str(Path(generated_file).resolve()),
         "accepted_bulk_hash": bulk_hash,
         "fixed_gene_list_hash": filtering_space.gene_hash,
@@ -3746,6 +3782,34 @@ def _prepare_fixed_gene_filter(dataset_name, sct_file, cell_types, gep, gene, co
         sct_genes = sct_reader.get_h5ad().var_names.tolist()
     finally:
         sct_reader.get_h5ad().file.close()
+    core_marker_genes = list(getattr(gene, "core_marker_genes", ()) or ())
+    sct_gene_set = set(sct_genes)
+    reference_gene_set = set(reference.columns)
+    available_core_marker_genes = [
+        marker
+        for marker in core_marker_genes
+        if marker in sct_gene_set and marker in reference_gene_set
+    ]
+    missing_core_marker_genes = [
+        marker
+        for marker in core_marker_genes
+        if marker not in sct_gene_set or marker not in reference_gene_set
+    ]
+    if missing_core_marker_genes:
+        logging.warning(
+            'Mixed dataset "%s": %d always-keep core marker genes are not shared '
+            "by the SCT and filtering reference and will be omitted: %s",
+            dataset_name,
+            len(missing_core_marker_genes),
+            missing_core_marker_genes,
+        )
+    if available_core_marker_genes:
+        logging.info(
+            'Mixed dataset "%s": adding %d available core marker genes to the '
+            "output gene set without changing the GEP-filtering feature set.",
+            dataset_name,
+            len(available_core_marker_genes),
+        )
     supplied_genes = None
     correlations = None
     correlation_file = None
@@ -3766,16 +3830,23 @@ def _prepare_fixed_gene_filter(dataset_name, sct_file, cell_types, gep, gene, co
                 'calculate_gene_cell_prop_correlation: true and run the source first.'
             )
         correlations = pd.read_csv(correlation_file, index_col=0)
-    genes, shared_count = select_fixed_genes(
+    filtering_genes, shared_count = select_fixed_genes(
         sct_genes, eligible_reference_genes, cell_types, supplied_genes=supplied_genes,
         correlations=correlations, corr_threshold=gene.corr_threshold, n_gene_max=gene.n_gene_max,
     )
+    genes = sorted(set(filtering_genes).union(available_core_marker_genes))
     space = FixedGeneFilter(
         genes, reference, reference_file, reference_subset, gep, result_dir,
         len(sct_genes), shared_count, correlation_file=correlation_file,
         reference_cancer_types=reference_cancer_types,
         dataset_name=dataset_name,
+        filtering_genes=filtering_genes,
     )
+    if gene.enabled and getattr(gene, "always_keep_core_marker_genes", False):
+        space.identity["always_keep_core_marker_genes"] = {
+            "requested": list(core_marker_genes),
+            "available": available_core_marker_genes,
+        }
     space.reference_variance_metadata = variance_metadata
     if variance_metadata:
         space.pca_identity.update(variance_metadata)
@@ -3936,7 +4007,9 @@ def _postprocess_fixed_gene_filter(dataset_name, generated_file, gene_params, fi
             if cached_model.n_features_in_ != len(filtering_space.genes):
                 raise ValueError("Comparison PCA gene order differs from G. Use a new output location.")
         filtering_by_gene_list_and_pca_plot(
-            bulk_log, getattr(filtering_space, "all_reference_log", filtering_space.reference_log),
+            bulk_log, getattr(
+                filtering_space, "all_reference_log", filtering_space.output_reference_log
+            ),
             filtering_space.genes,
             str(result_dir), dataset_name, n_components=gene_params.pca_n_components,
             pca_model_name_postfix=postfix, pca_model_file_path=str(model),
@@ -4584,6 +4657,9 @@ def _build_mixed_dataset_summary(
         "gep_filtering_removed_n_samples": gep_filtering_removed_n_samples,
         "gene_filtering_enabled": gene_filtering.enabled,
         "gene_filtering_type": gene_filtering.filtering_type if gene_filtering.enabled else None,
+        "always_keep_core_marker_genes": bool(
+            getattr(gene_filtering, "always_keep_core_marker_genes", False)
+        ) if gene_filtering.enabled else False,
         "gene_filtering_reference_variance_threshold": gene_filtering.reference_variance_threshold,
         "gene_filtering_correlation_reference_dataset": gene_filtering.correlation_reference_dataset,
         "filtered_bulk_gep_file": postprocess_outputs.get("filtered_bulk_gep_file"),
