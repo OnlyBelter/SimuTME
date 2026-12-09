@@ -22,7 +22,7 @@ ground-truth cell fractions.
 7. Subset reference and simulated profiles to the configured GEP-filtering
    feature set and normalize each row to 1,000,000 in linear TPM. If
    `always_keep_core_marker_genes` is enabled, the output gene set also
-   includes available shared core markers; these markers do not enter the
+   includes available core and immune-state markers; neither set enters the
    GEP-filtering feature set.
 8. Optionally reject profiles by gene ranges and the configured
    reference-based GEP filtering method.
@@ -610,17 +610,18 @@ gene filtering enabled, all generated profiles are normalized and exported on
 G without profile rejection.
 
 Set `always_keep_core_marker_genes: true` globally under `parameters` or on an
-individual Mixed dataset to preserve available shared core markers in its
-output gene set when `gene_filtering` is enabled. The option defaults to
-`false` when omitted. A marker must occur in both the SCT reference and the
-resolved gene-filtering reference. Preserved markers are added after
-reference-variance and correlation or supplied-list selection. They remain
-outside the GEP-filtering feature set, so they do not change gene-range,
-distance, or PCA-based profile acceptance. In
+individual Mixed dataset to preserve available core and immune-state markers
+in its output gene set when `gene_filtering` is enabled. The option defaults
+to `false` when omitted. A marker must occur in both the SCT reference and the
+resolved gene-filtering reference. SimuTME adds these markers after
+reference-variance and correlation or supplied-list selection. Immune-state
+markers are output-retention-only; they don't become cell-type marker-ratio
+features. Neither marker set enters the GEP-filtering feature set, so they
+don't change gene-range, distance, or PCA-based profile acceptance. In
 `high_corr_gene_and_quantile_range` mode, preserved markers that occur in the
 output gene set also remain in the filtered output even when they fail the
-post-GEP gene-quantile criterion. SimuTME logs unavailable markers and records
-the requested and available markers in filtering metadata.
+post-GEP quantile criterion. SimuTME logs unavailable markers and records
+requested and available output markers in filtering metadata.
 
 `gep_filtering` gates profile rejection. `gep_filtering_by_gene_range`
 enables the range acceptance check; it does not remove genes. The supported

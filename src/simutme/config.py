@@ -55,6 +55,26 @@ DEFAULT_CORE_MARKER_GENE_LIST = tuple(
     )
 )
 
+# Retained in Mixed outputs without defining an additional cell-type signature.
+DEFAULT_IMMUNE_STATE_MARKER_GENES = (
+    'PDCD1', 'TIGIT',    'CD5',      'CD28',     'CCR7',   'IL10',   'IL3RA', 'LAG3',
+    'CTLA4', 'FOXP3',    'CD84',     'CCL7',     'IFNGR1', 'IFNGR2', 'CD38', 'ZAP70',
+    'GZMM',  'GZMA',     'GZMB',     'CD44',     'CD40',   'CCL3',   'FSCN1', 'TVP23A',
+    'CD163', 'TNFAIP6',  'CD14',     'HLA-DRA',  'S100A4', 'PRDM1',  'XCL2',
+    'TGFB1', 'TNFRSF14', 'TNFRSF18', 'SELL',     'TCF7',   'KLRB1',  'IL4',
+    'STAT6', 'GATA3',    'IRF4',     'NR4A2',    'IFNG',   'CXCL13', 'CREM', 'STAT4',
+)
+
+DEFAULT_OUTPUT_MARKER_GENE_LIST = tuple(
+    dict.fromkeys(
+        gene
+        for gene in (
+            *DEFAULT_CORE_MARKER_GENE_LIST,
+            *DEFAULT_IMMUNE_STATE_MARKER_GENES,
+        )
+    )
+)
+
 # Cell type to subtypes in the pooled single-cell RNA-seq dataset. And will be used to simulate the single-cell-type GEPs (sctGEPs).
 # If no subtypes, the same cell type name will be used as the subtype name.
 CELL_TYPE2SUBTYPE_SCT = {'B Cells': ['Non-plasma B cells', 'Plasma B cells'],

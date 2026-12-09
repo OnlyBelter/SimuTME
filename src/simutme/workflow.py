@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Any, Literal, Optional
 from threadpoolctl import threadpool_limits
 
-from .config import DEFAULT_CORE_MARKER_GENE_LIST
+from .config import DEFAULT_OUTPUT_MARKER_GENE_LIST
 from .utility import do_pca_analysis, plot_pca, safe_pca_transform
 from .utility import cal_corr_gene_exp_with_cell_frac
 # Assuming these are existing imports in your project
@@ -710,7 +710,7 @@ class ResolvedGeneFilteringParams:
     comparison_pca_solver: str = "auto"
     comparison_pca_threads: int = 4
     always_keep_core_marker_genes: bool = False
-    core_marker_genes: Tuple[str, ...] = ()
+    output_marker_genes: Tuple[str, ...] = ()
 
 
 def _resolve_optional_path_value(value: Any) -> str | None:
@@ -1200,8 +1200,8 @@ def _resolve_gene_filtering_params(
     )
     if not isinstance(always_keep_core_marker_genes, bool):
         raise ValueError('"always_keep_core_marker_genes" must be a boolean.')
-    core_marker_genes = (
-        DEFAULT_CORE_MARKER_GENE_LIST
+    output_marker_genes = (
+        DEFAULT_OUTPUT_MARKER_GENE_LIST
         if enabled and always_keep_core_marker_genes
         else ()
     )
@@ -1241,7 +1241,7 @@ def _resolve_gene_filtering_params(
         correlation_reference_dataset=correlation_reference_dataset or None,
         reference_variance_threshold=variance_threshold,
         always_keep_core_marker_genes=always_keep_core_marker_genes,
-        core_marker_genes=core_marker_genes,
+        output_marker_genes=output_marker_genes,
     )
     if len(resolved.pca_figsize) != 2:
         raise ValueError('"gene_filtering_pca_figsize" must contain exactly two values.')
@@ -3005,12 +3005,12 @@ def _post_gep_gene_quantile_filter(
         q_col_name=gene_params.q_col_name,
     )
     passing = set(passing_genes)
-    protected_core_markers = set(
-        getattr(gene_params, "core_marker_genes", ()) or ()
+    protected_output_markers = set(
+        getattr(gene_params, "output_marker_genes", ()) or ()
     ).intersection(filtering_space.genes)
     final_genes = [
         gene for gene in filtering_space.genes
-        if gene in passing or gene in protected_core_markers
+        if gene in passing or gene in protected_output_markers
     ]
     if not final_genes:
         if _post_gep_rebuild_marker_path(filtering_space.result_dir).exists():
@@ -3044,7 +3044,7 @@ def _post_gep_gene_quantile_filter(
         "always_keep_core_marker_genes": bool(
             getattr(gene_params, "always_keep_core_marker_genes", False)
         ),
-        "protected_core_marker_genes": sorted(protected_core_markers),
+        "protected_output_marker_genes": sorted(protected_output_markers),
         "accepted_bulk_file": str(Path(generated_file).resolve()),
         "accepted_bulk_hash": bulk_hash,
         "fixed_gene_list_hash": filtering_space.gene_hash,
@@ -3782,33 +3782,33 @@ def _prepare_fixed_gene_filter(dataset_name, sct_file, cell_types, gep, gene, co
         sct_genes = sct_reader.get_h5ad().var_names.tolist()
     finally:
         sct_reader.get_h5ad().file.close()
-    core_marker_genes = list(getattr(gene, "core_marker_genes", ()) or ())
+    output_marker_genes = list(getattr(gene, "output_marker_genes", ()) or ())
     sct_gene_set = set(sct_genes)
     reference_gene_set = set(reference.columns)
-    available_core_marker_genes = [
+    available_output_marker_genes = [
         marker
-        for marker in core_marker_genes
+        for marker in output_marker_genes
         if marker in sct_gene_set and marker in reference_gene_set
     ]
-    missing_core_marker_genes = [
+    missing_output_marker_genes = [
         marker
-        for marker in core_marker_genes
+        for marker in output_marker_genes
         if marker not in sct_gene_set or marker not in reference_gene_set
     ]
-    if missing_core_marker_genes:
+    if missing_output_marker_genes:
         logging.warning(
-            'Mixed dataset "%s": %d always-keep core marker genes are not shared '
+            'Mixed dataset "%s": %d output-retained marker genes are not shared '
             "by the SCT and filtering reference and will be omitted: %s",
             dataset_name,
-            len(missing_core_marker_genes),
-            missing_core_marker_genes,
+            len(missing_output_marker_genes),
+            missing_output_marker_genes,
         )
-    if available_core_marker_genes:
+    if available_output_marker_genes:
         logging.info(
-            'Mixed dataset "%s": adding %d available core marker genes to the '
+            'Mixed dataset "%s": adding %d available output-retained marker genes to the '
             "output gene set without changing the GEP-filtering feature set.",
             dataset_name,
-            len(available_core_marker_genes),
+            len(available_output_marker_genes),
         )
     supplied_genes = None
     correlations = None
@@ -3834,7 +3834,7 @@ def _prepare_fixed_gene_filter(dataset_name, sct_file, cell_types, gep, gene, co
         sct_genes, eligible_reference_genes, cell_types, supplied_genes=supplied_genes,
         correlations=correlations, corr_threshold=gene.corr_threshold, n_gene_max=gene.n_gene_max,
     )
-    genes = sorted(set(filtering_genes).union(available_core_marker_genes))
+    genes = sorted(set(filtering_genes).union(available_output_marker_genes))
     space = FixedGeneFilter(
         genes, reference, reference_file, reference_subset, gep, result_dir,
         len(sct_genes), shared_count, correlation_file=correlation_file,
@@ -3843,9 +3843,9 @@ def _prepare_fixed_gene_filter(dataset_name, sct_file, cell_types, gep, gene, co
         filtering_genes=filtering_genes,
     )
     if gene.enabled and getattr(gene, "always_keep_core_marker_genes", False):
-        space.identity["always_keep_core_marker_genes"] = {
-            "requested": list(core_marker_genes),
-            "available": available_core_marker_genes,
+        space.identity["always_keep_output_marker_genes"] = {
+            "requested": list(output_marker_genes),
+            "available": available_output_marker_genes,
         }
     space.reference_variance_metadata = variance_metadata
     if variance_metadata:

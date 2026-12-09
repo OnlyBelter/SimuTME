@@ -9,7 +9,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from simutme.config import DEFAULT_CORE_MARKER_GENE_LIST
+from simutme.config import (
+    DEFAULT_CORE_MARKER_GENE_LIST,
+    DEFAULT_CORE_MARKER_GENES,
+    DEFAULT_IMMUNE_STATE_MARKER_GENES,
+    DEFAULT_OUTPUT_MARKER_GENE_LIST,
+)
 import simutme.workflow as workflow
 from simutme.simulation.filtering import normalize_selected, reference_variance_mask
 from tests.test_correlation_first_filtering import workflow_case, gep_params
@@ -25,6 +30,16 @@ def test_core_marker_config_is_opt_in_and_example_enables_it(workflow_case):
     assert example_config.always_keep_core_marker_genes is True
     assert len(DEFAULT_CORE_MARKER_GENE_LIST) == 37
     assert len(set(DEFAULT_CORE_MARKER_GENE_LIST)) == 37
+    assert "Immuno state marker" not in DEFAULT_CORE_MARKER_GENES
+    assert set(DEFAULT_IMMUNE_STATE_MARKER_GENES).issubset(
+        DEFAULT_OUTPUT_MARKER_GENE_LIST
+    )
+    assert len(DEFAULT_OUTPUT_MARKER_GENE_LIST) == len(
+        set(DEFAULT_OUTPUT_MARKER_GENE_LIST)
+    )
+    assert "PD1" not in DEFAULT_OUTPUT_MARKER_GENE_LIST
+    assert "PDCD1" in DEFAULT_OUTPUT_MARKER_GENE_LIST
+    assert DEFAULT_IMMUNE_STATE_MARKER_GENES.count("IFNG") == 1
 
 
 @pytest.mark.parametrize("threshold", [True, -1, np.nan, np.inf, "1"])
@@ -91,7 +106,7 @@ def test_always_keep_core_markers_bypass_gene_filters_and_warn_when_missing(
     config.always_keep_core_marker_genes = True
     config.gene_filtering_reference_variance_threshold = 1.0
     marker_genes = ("unused", "missing")
-    monkeypatch.setattr(workflow, "DEFAULT_CORE_MARKER_GENE_LIST", marker_genes)
+    monkeypatch.setattr(workflow, "DEFAULT_OUTPUT_MARKER_GENE_LIST", marker_genes)
     caplog.set_level("WARNING")
 
     supplied_genes = tmp_path / "supplied_genes.csv"
@@ -116,13 +131,13 @@ def test_always_keep_core_markers_bypass_gene_filters_and_warn_when_missing(
     assert space.filtering_genes == ["a"]
     assert not space.reference_variance_table.loc["unused", "variance_pass"]
     assert space.reference_variance_table.loc["unused", "selected_in_G"]
-    assert space.identity["always_keep_core_marker_genes"] == {
+    assert space.identity["always_keep_output_marker_genes"] == {
         "requested": ["unused", "missing"],
         "available": ["unused"],
     }
     assert "missing" in caplog.text
 
-    monkeypatch.setattr(workflow, "DEFAULT_CORE_MARKER_GENE_LIST", ("a",))
+    monkeypatch.setattr(workflow, "DEFAULT_OUTPUT_MARKER_GENE_LIST", ("a",))
     selected_marker_gene = workflow._resolve_gene_filtering_params(
         "target", params, config
     )
@@ -139,7 +154,7 @@ def test_always_keep_core_markers_bypass_gene_filters_and_warn_when_missing(
         tmp_path / "selected_markers",
     )
     assert selected_marker_space.genes == ["a"]
-    assert selected_marker_space.identity["always_keep_core_marker_genes"] == {
+    assert selected_marker_space.identity["always_keep_output_marker_genes"] == {
         "requested": ["a"],
         "available": ["a"],
     }

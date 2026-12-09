@@ -74,7 +74,7 @@ def _make_gene_params(**overrides):
         "pca_figsize": (5.0, 5.0),
         "n_sample_for_pca": None,
         "always_keep_core_marker_genes": False,
-        "core_marker_genes": (),
+        "output_marker_genes": (),
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -217,7 +217,7 @@ def test_post_gep_quantile_filter_preserves_always_keep_core_markers(
         generated_file,
         _make_gene_params(
             always_keep_core_marker_genes=True,
-            core_marker_genes=("g3",),
+            output_marker_genes=("g3",),
         ),
         space,
     )
@@ -233,7 +233,7 @@ def test_post_gep_quantile_filter_preserves_always_keep_core_markers(
         .with_suffix(".metadata.json")
         .read_text()
     )
-    assert metadata["identity"]["protected_core_marker_genes"] == ["g3"]
+    assert metadata["identity"]["protected_output_marker_genes"] == ["g3"]
 
 
 @pytest.mark.parametrize("expression", [1.0, 3.0])

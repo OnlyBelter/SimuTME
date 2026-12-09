@@ -343,15 +343,16 @@ Both paths default to `paths.tcga_merged_tpm_file_path`.
 
 `always_keep_core_marker_genes` defaults to `false` and can be set globally
 under `parameters` or overridden for an individual Mixed dataset. When true
-and `gene_filtering` is enabled, available shared core markers are added to the
-output gene set after reference-variance and correlation or supplied-list
-selection. A marker must occur in both the SCT reference and the resolved
-gene-filtering reference. These markers stay outside the GEP-filtering feature
-set, so they don't affect profile acceptance. In
-`high_corr_gene_and_quantile_range` mode, preserved markers also remain in the
-filtered output even if they fail the post-GEP gene-quantile criterion.
-SimuTME logs unavailable markers and records requested and available markers
-in filtering metadata.
+and `gene_filtering` is enabled, SimuTME adds available core markers and
+immune-state markers to the output gene set after reference-variance and
+correlation or supplied-list selection. A gene must occur in both the SCT
+reference and the resolved gene-filtering reference. Immune-state markers are
+output-retention-only; they don't become cell-type marker-ratio features.
+Neither marker set enters the GEP-filtering feature set, so neither changes
+profile acceptance. In `high_corr_gene_and_quantile_range` mode, these markers
+also remain in the filtered output even if they fail the post-GEP quantile
+criterion. SimuTME logs unavailable markers and records requested
+and available output markers in filtering metadata.
 
 Use `gene_filtering_type: high_corr_gene` for correlation-only gene
 selection. To also remove genes after GEP-level sample filtering, use
