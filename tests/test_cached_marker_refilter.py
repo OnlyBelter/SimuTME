@@ -13,8 +13,8 @@ import simutme.workflow as workflow
 from simutme.simulation.filtering import (
     FixedGeneFilter,
     identity_hash,
-    identity_differs_only_by_output_marker_retention,
-    validate_metadata_allowing_marker_retention_change,
+    identity_differs_only_in_cached_refilter_fields,
+    validate_metadata_for_cached_refilter,
     write_metadata,
 )
 from simutme.simulation.simulator import BulkGEPGenerator, GEPGenerationConfig
@@ -92,6 +92,7 @@ def _make_marker_refilter_inputs(tmp_path):
         "available": markers,
     }
     source_identity = copy.deepcopy(space.identity)
+    source_identity["generation"]["seed"] = 99
     source_identity["always_keep_output_marker_genes"] = {
         "requested": list(DEFAULT_CORE_MARKER_GENE_LIST),
         "available": list(DEFAULT_CORE_MARKER_GENE_LIST),
@@ -186,8 +187,8 @@ def _make_marker_refilter_inputs(tmp_path):
     }
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     generator = SimpleNamespace(
-        _marker_only_filtering_identity_reuse=True,
-        _marker_only_source_filtering_identity=source_identity,
+        _cached_refilter_identity_reuse=True,
+        _cached_refilter_source_filtering_identity=source_identity,
     )
     config = SimpleNamespace(
         _dataset_definitions={},
@@ -211,30 +212,74 @@ def _make_marker_refilter_inputs(tmp_path):
     )
 
 
-def test_output_marker_identity_must_be_the_only_identity_difference(tmp_path):
+def test_cached_refilter_ignores_generation_and_output_marker_identity(tmp_path, caplog):
     source = {"generation": {"seed": 3}, "always_keep_output_marker_genes": ["A"]}
-    expected = {"generation": {"seed": 3}, "always_keep_output_marker_genes": ["A", "B"]}
+    expected = {"generation": {"seed": 4}, "always_keep_output_marker_genes": ["A", "B"]}
     path = tmp_path / "metadata.json"
     write_metadata(path, source, stats={})
 
-    metadata, marker_changed = validate_metadata_allowing_marker_retention_change(
-        path, expected
+    metadata, refilter_compatible = validate_metadata_for_cached_refilter(
+        path,
+        expected,
+        allow_generation_difference=True,
     )
     assert metadata["identity"] == source
-    assert marker_changed
-    assert identity_differs_only_by_output_marker_retention(source, expected)
-    assert not identity_differs_only_by_output_marker_retention(
+    assert refilter_compatible
+    assert identity_differs_only_in_cached_refilter_fields(
         source,
-        {"generation": {"seed": 4}, "always_keep_output_marker_genes": ["A", "B"]},
+        expected,
+        allow_generation_difference=True,
+    )
+    with pytest.raises(ValueError, match=r"generation.seed"):
+        validate_metadata_for_cached_refilter(path, expected)
+    assert "generation.seed" in caplog.text
+    assert not identity_differs_only_in_cached_refilter_fields(
+        source,
+        {
+            "generation": {"seed": 4},
+            "always_keep_output_marker_genes": ["A", "B"],
+            "reference_hash": "changed",
+        },
+        allow_generation_difference=True,
     )
     with pytest.raises(ValueError, match="Incompatible filtering metadata"):
-        validate_metadata_allowing_marker_retention_change(
+        validate_metadata_for_cached_refilter(
             path,
-            {"generation": {"seed": 4}, "always_keep_output_marker_genes": ["A"]},
+            {
+                "generation": {"seed": 4},
+                "always_keep_output_marker_genes": ["A"],
+                "reference_hash": "changed",
+            },
+            allow_generation_difference=True,
         )
 
 
-def test_simulator_reuses_marker_only_cache_without_rewriting_source_metadata(
+def test_incompatible_metadata_logs_nested_identity_differences(tmp_path, caplog):
+    source = {
+        "generation": {"seed": 11, "n_samples": 5},
+        "reference_hash": "old-reference",
+    }
+    expected = {
+        "generation": {"seed": 12, "n_samples": 5},
+        "reference_hash": "new-reference",
+    }
+    path = tmp_path / "metadata.json"
+    write_metadata(path, source)
+
+    with pytest.raises(ValueError, match=r"reference_hash.*saved='old-reference'"):
+        validate_metadata_for_cached_refilter(
+            path,
+            expected,
+            allow_generation_difference=True,
+        )
+
+    assert "generation.seed" not in caplog.text
+    assert "reference_hash" in caplog.text
+    assert "saved='old-reference'" in caplog.text
+    assert "current='new-reference'" in caplog.text
+
+
+def test_simulator_reuses_cached_refilter_without_rewriting_source_metadata(
     tmp_path, monkeypatch,
 ):
     inputs = _make_marker_refilter_inputs(tmp_path)
@@ -277,6 +322,7 @@ def test_simulator_reuses_marker_only_cache_without_rewriting_source_metadata(
     metadata = json.loads(metadata_path.read_text())
     current_identity = metadata["identity"]
     source_identity = copy.deepcopy(current_identity)
+    source_identity["generation"]["seed"] = 999
     source_identity["always_keep_output_marker_genes"] = {
         "requested": list(DEFAULT_CORE_MARKER_GENE_LIST),
         "available": list(DEFAULT_CORE_MARKER_GENE_LIST),
@@ -284,16 +330,19 @@ def test_simulator_reuses_marker_only_cache_without_rewriting_source_metadata(
     metadata["identity"] = source_identity
     metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     original_metadata = metadata_path.read_bytes()
+    with pytest.raises(ValueError, match=r"generation.seed"):
+        generator._prepare_filtering_artifacts(config)
+    config.allow_cached_post_gep_refilter = True
     monkeypatch.setattr(
         generator,
         "_save_filtering_metadata",
-        lambda: pytest.fail("marker-only reuse must preserve source metadata"),
+        lambda: pytest.fail("cached refilter must preserve source metadata"),
     )
 
     generator._prepare_filtering_artifacts(config)
 
-    assert generator._marker_only_filtering_identity_reuse
-    assert generator._marker_only_source_filtering_identity == source_identity
+    assert generator._cached_refilter_identity_reuse
+    assert generator._cached_refilter_source_filtering_identity == source_identity
     assert metadata_path.read_bytes() == original_metadata
 
     changed_fractions = pd.read_csv(inputs.fraction_file, index_col=0)
@@ -303,7 +352,7 @@ def test_simulator_reuses_marker_only_cache_without_rewriting_source_metadata(
         generator._prepare_filtering_artifacts(config)
 
 
-def test_marker_only_refilter_reuses_accepted_h5ad_and_keeps_all_83_markers(
+def test_cached_refilter_reuses_accepted_h5ad_and_keeps_all_83_markers(
     tmp_path, monkeypatch,
 ):
     inputs = _make_marker_refilter_inputs(tmp_path)
@@ -315,7 +364,7 @@ def test_marker_only_refilter_reuses_accepted_h5ad_and_keeps_all_83_markers(
         lambda **kwargs: [PASSING_NON_MARKER],
     )
 
-    result = workflow._run_marker_only_cached_refilter(
+    result = workflow._run_cached_post_gep_refilter(
         dataset_name=DATASET_NAME,
         generated_file=inputs.generated_file,
         fraction_file=inputs.fraction_file,
@@ -340,15 +389,18 @@ def test_marker_only_refilter_reuses_accepted_h5ad_and_keeps_all_83_markers(
     artifact_metadata = json.loads(
         inputs.output_file.with_suffix(".metadata.json").read_text()
     )["identity"]
-    assert artifact_metadata["marker_only_refilter"]["source_filtering_identity_hash"] == (
+    assert artifact_metadata["cached_post_gep_refilter"]["source_filtering_identity_hash"] == (
         identity_hash(inputs.source_identity)
     )
-    assert artifact_metadata["marker_only_refilter"]["protected_output_marker_genes"] == (
+    assert artifact_metadata["cached_post_gep_refilter"]["protected_output_marker_genes"] == (
         inputs.markers
+    )
+    assert artifact_metadata["filtering_identity"]["generation"] == (
+        inputs.source_identity["generation"]
     )
     refreshed_summary = json.loads(inputs.summary_path.read_text())
     assert refreshed_summary["filtering_cache_identity"] == identity_hash(
-        inputs.filtering_space.identity
+        inputs.source_identity
     )
     assert refreshed_summary["post_gep_marker_refilter"]["source_filtering_identity_hash"] == (
         identity_hash(inputs.source_identity)
@@ -366,7 +418,7 @@ def test_marker_only_refilter_reuses_accepted_h5ad_and_keeps_all_83_markers(
     )
 
 
-def test_existing_filtered_h5ad_skips_marker_refilter(tmp_path, monkeypatch):
+def test_existing_filtered_h5ad_skips_cached_refilter(tmp_path, monkeypatch):
     inputs = _make_marker_refilter_inputs(tmp_path)
     inputs.output_file.write_bytes(b"leave-existing-output-untouched")
     original = inputs.output_file.read_bytes()
@@ -376,7 +428,7 @@ def test_existing_filtered_h5ad_skips_marker_refilter(tmp_path, monkeypatch):
         lambda **kwargs: pytest.fail("existing filtered H5AD should skip filtering"),
     )
 
-    result = workflow._run_marker_only_cached_refilter(
+    result = workflow._run_cached_post_gep_refilter(
         DATASET_NAME,
         inputs.generated_file,
         inputs.fraction_file,
@@ -392,13 +444,49 @@ def test_existing_filtered_h5ad_skips_marker_refilter(tmp_path, monkeypatch):
     assert DATASET_NAME in inputs.config._generated_mixed_outputs
 
 
+def test_cached_refilter_can_apply_updated_gene_quantile_range(tmp_path, monkeypatch):
+    inputs = _make_marker_refilter_inputs(tmp_path)
+    accepted_before = inputs.generated_file.read_bytes()
+    changed_range = [0.01, 0.5, 0.99]
+    inputs.gene_params.quantile_range = changed_range
+    inputs.gene_params.q_col_name = workflow._resolve_quantile_col_names(
+        None, changed_range, "gene_filtering_quantile_range"
+    )
+    monkeypatch.setattr(
+        workflow,
+        "get_gene_list_filtered_by_quantile_range",
+        lambda **kwargs: [PASSING_NON_MARKER],
+    )
+
+    result = workflow._run_cached_post_gep_refilter(
+        DATASET_NAME,
+        inputs.generated_file,
+        inputs.fraction_file,
+        3,
+        inputs.config,
+        inputs.gene_params,
+        inputs.filtering_space,
+        inputs.generator,
+    )
+
+    assert result == str(inputs.generated_file)
+    assert inputs.generated_file.read_bytes() == accepted_before
+    assert json.loads(inputs.summary_path.read_text())[
+        "post_gep_gene_quantile_filter"
+    ]["quantile_range"] == changed_range
+    artifact_identity = json.loads(
+        inputs.output_file.with_suffix(".metadata.json").read_text()
+    )["identity"]
+    assert artifact_identity["gene_filtering_quantile_range"] == changed_range
+
+
 def test_marker_missing_from_fixed_gene_set_fails_closed(tmp_path):
     inputs = _make_marker_refilter_inputs(tmp_path)
     absent = inputs.markers[-1]
     inputs.filtering_space.genes.remove(absent)
 
     with pytest.raises(ValueError, match=absent):
-        workflow._run_marker_only_cached_refilter(
+        workflow._run_cached_post_gep_refilter(
             DATASET_NAME,
             inputs.generated_file,
             inputs.fraction_file,

@@ -9,9 +9,12 @@ that changed on a given date.
 ### Refilter cached Mixed profiles for output-marker retention
 
 After updating SimuTME, the same Mixed configuration can reuse accepted
-profiles when only the output-marker identity changed. Remove the existing
-post-quantile filtered H5AD to rebuild it; the accepted H5AD, cell fractions,
-and original filtering metadata remain unchanged.
+profiles when generation settings and/or output-marker retention differ.
+Generation settings remain provenance because no Mixed profiles are generated
+during this refilter. The current gene-quantile range is applied when the
+post-quantile filtered H5AD is removed; an existing filtered file is skipped.
+The accepted H5AD, cell fractions, and original filtering metadata remain
+unchanged.
 
 ## November 25, 2026
 

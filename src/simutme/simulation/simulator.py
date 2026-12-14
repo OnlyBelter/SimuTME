@@ -49,7 +49,7 @@ from .sampling_seeds import (
 )
 from .filtering import (
     FixedGeneFilter, validate_gep_filtering_method, validate_metadata,
-    validate_metadata_allowing_marker_retention_change, write_metadata,
+    validate_metadata_for_cached_refilter, write_metadata,
 )
 # from .nneighbors_shared_memory import parallel_sample_with_nearest_neighbors
 
@@ -114,11 +114,14 @@ class GEPGenerationConfig:
     mixed_serial_seed: Optional[int] = None
     n_subgroup: Optional[int] = None
     max_samples_per_cancer_type: Optional[int] = None
+    allow_cached_post_gep_refilter: bool = False
 
     def __post_init__(self):
         """Validate configuration."""
         if self.n_samples <= 0:
             raise ValueError("n_samples must be positive")
+        if not isinstance(self.allow_cached_post_gep_refilter, bool):
+            raise ValueError("allow_cached_post_gep_refilter must be a boolean.")
         if self.simu_method not in ('ave', 'mul'):
             raise ValueError(f"Invalid simu_method: {self.simu_method}")
         validate_gep_filtering_method(self.filtering_method)
@@ -803,7 +806,7 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
         if (
             config.mixed_candidate_workers
-            and not getattr(self, "_marker_only_filtering_identity_reuse", False)
+            and not getattr(self, "_cached_refilter_identity_reuse", False)
         ):
             self._validate_parallel_checkpoint()
 
@@ -1070,15 +1073,16 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
     def _prepare_filtering_artifacts(self, config, *, persist_filtering_metadata=True):
         space = self.filtering_space
-        marker_only_identity_reuse = False
-        self._marker_only_filtering_identity_reuse = False
-        self._marker_only_source_filtering_identity = None
+        cached_refilter_identity_reuse = False
+        self._cached_refilter_identity_reuse = False
+        self._cached_refilter_source_filtering_identity = None
         generation = {
             item.name: getattr(config, item.name)
             for item in fields(config)
             if item.name not in (
                 "filtering_space", "log_file_path", "n_threads", "show_filtering_info",
                 "mixed_candidate_workers", "mixed_candidate_seed", "mixed_serial_seed",
+                "allow_cached_post_gep_refilter",
             )
         }
         if getattr(self, "serial_sampling_seed_metadata", None) is not None:
@@ -1137,20 +1141,23 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             except ValueError:
                 if not self.generated_bulk_gep_fp.is_file():
                     raise
-                metadata, marker_only_identity_reuse = (
-                    validate_metadata_allowing_marker_retention_change(
+                metadata, cached_refilter_identity_reuse = (
+                    validate_metadata_for_cached_refilter(
                         self.filtering_metadata_path,
                         space.identity,
+                        allow_generation_difference=(
+                            config.allow_cached_post_gep_refilter
+                        ),
                     )
                 )
-                if not marker_only_identity_reuse:
+                if not cached_refilter_identity_reuse:
                     raise
-                self._marker_only_source_filtering_identity = json.loads(
+                self._cached_refilter_source_filtering_identity = json.loads(
                     json.dumps(metadata["identity"])
                 )
                 logger.info(
-                    "Reusing accepted Mixed H5AD after output-marker retention changed; "
-                    "generation and fixed-gene identities match."
+                    "Reusing accepted Mixed H5AD for post-GEP refilter; generation "
+                    "identity is provenance, while filtering and fixed-gene identities match."
                 )
             space.restore_stats(metadata.get("stats", {}))
             for key, value in metadata.get("generator_stats", {}).items():
@@ -1209,8 +1216,8 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         if space.pca is not None:
             self.gep_filtering_pca_target = space.pca.n_components
             self.gep_filtering_n_pcs = int(space.pca.n_components_)
-        self._marker_only_filtering_identity_reuse = marker_only_identity_reuse
-        if marker_only_identity_reuse:
+        self._cached_refilter_identity_reuse = cached_refilter_identity_reuse
+        if cached_refilter_identity_reuse:
             logger.info(
                 "Preserving original filtering_metadata.json as generation provenance."
             )

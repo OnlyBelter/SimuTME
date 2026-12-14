@@ -45,7 +45,7 @@ from .simulation.simu_helper import normalize_n_base_values
 from .simulation.sampling_seeds import validate_seed
 from .simulation.filtering import (
     FixedGeneFilter, NORMALIZATION_VERSION, identity_hash,
-    identity_differs_only_by_output_marker_retention, normalize_selected,
+    identity_differs_only_in_cached_refilter_fields, normalize_selected,
     select_fixed_genes, reference_variance_mask, validate_metadata,
     normalize_cancer_type_overrides, validate_cancer_type_pca_target,
     validate_gep_filtering_method, write_metadata,
@@ -1491,7 +1491,7 @@ def _register_cached_mixed_outputs(
     }
 
 
-def _run_marker_only_cached_refilter(
+def _run_cached_post_gep_refilter(
     dataset_name,
     generated_file,
     fraction_file,
@@ -1501,12 +1501,12 @@ def _run_marker_only_cached_refilter(
     filtering_space,
     bulk_generator,
 ):
-    """Refresh post-GEP outputs when only output-marker retention changed."""
-    if not getattr(bulk_generator, "_marker_only_filtering_identity_reuse", False):
+    """Refresh post-GEP outputs from an accepted Mixed H5AD without regeneration."""
+    if not getattr(bulk_generator, "_cached_refilter_identity_reuse", False):
         return None
     if gene_params.filtering_type != "high_corr_gene_and_quantile_range":
         raise ValueError(
-            f'Mixed dataset "{dataset_name}" has a marker-only cache identity change, '
+            f'Mixed dataset "{dataset_name}" has an incompatible cached identity change, '
             "but its gene-filtering mode is not high_corr_gene_and_quantile_range."
         )
 
@@ -1515,7 +1515,7 @@ def _run_marker_only_cached_refilter(
     metadata_path = result_dir / "filtering_metadata.json"
     try:
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        source_filtering_identity = bulk_generator._marker_only_source_filtering_identity
+        source_filtering_identity = bulk_generator._cached_refilter_source_filtering_identity
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, AttributeError, TypeError) as exc:
         raise ValueError(
@@ -1530,7 +1530,6 @@ def _run_marker_only_cached_refilter(
             f'Mixed dataset "{dataset_name}" has inconsistent source filtering metadata.'
         )
     source_identity_hash = identity_hash(source_filtering_identity)
-    current_identity_hash = identity_hash(filtering_space.identity)
     requested_markers = list(gene_params.output_marker_genes or ())
     marker_identity = filtering_space.identity.get(
         "always_keep_output_marker_genes", {}
@@ -1565,34 +1564,22 @@ def _run_marker_only_cached_refilter(
             "H5AD and current post-GEP filter configuration."
         )
 
-    quantile_summary = summary.get("post_gep_gene_quantile_filter") or {}
-    if quantile_summary.get("quantile_range") != list(gene_params.quantile_range):
-        raise ValueError(
-            f'Mixed dataset "{dataset_name}" gene quantile range changed along with '
-            "the marker identity. Refilter marker retention and quantile settings "
-            "in separate runs."
-        )
-
     previous_refilter = summary.get("post_gep_marker_refilter") or {}
     summary_identity_hash = summary.get("filtering_cache_identity")
-    if summary_identity_hash not in (source_identity_hash, current_identity_hash):
-        raise ValueError(
-            f'Mixed dataset "{dataset_name}" summary filtering identity is incompatible '
-            "with the accepted H5AD."
-        )
-    if summary_identity_hash == current_identity_hash and (
-        previous_refilter.get("source_filtering_identity_hash") != source_identity_hash
+    if (
+        summary_identity_hash != source_identity_hash
+        and previous_refilter.get("source_filtering_identity_hash") != source_identity_hash
     ):
         raise ValueError(
             f'Mixed dataset "{dataset_name}" summary does not record the source '
-            "filtering identity for this marker-only refilter."
+            "filtering identity for this cached refilter."
         )
 
     rebuild_marker = _post_gep_rebuild_marker_path(result_dir)
     if expected_output.is_file() and not rebuild_marker.exists():
         logging.info(
             'Mixed dataset "%s": post-quantile H5AD already exists; skipping '
-            "marker-only refilter. Remove that filtered H5AD to rebuild it.",
+            "cached refilter. Remove that filtered H5AD to rebuild it.",
             dataset_name,
         )
         _register_cached_mixed_outputs(
@@ -1615,21 +1602,27 @@ def _run_marker_only_cached_refilter(
         previous_filtering_identity = previous_artifact.get("filtering_identity")
         source_identity_matches = previous_filtering_identity == source_filtering_identity
         current_identity_matches = previous_filtering_identity == filtering_space.identity
-        previous_refilter_identity = previous_artifact.get("marker_only_refilter") or {}
-        if current_identity_matches and (
-            previous_refilter_identity.get("source_filtering_identity_hash")
+        previous_refilter_identity = (
+            previous_artifact.get("cached_post_gep_refilter")
+            or previous_artifact.get("marker_only_refilter")
+            or {}
+        )
+        if (
+            previous_refilter_identity
+            and previous_refilter_identity.get("source_filtering_identity_hash")
             != source_identity_hash
         ):
             raise ValueError(
                 f'Mixed dataset "{dataset_name}" post-filter metadata has an '
-                "incompatible marker-refilter source identity."
+                "incompatible cached-refilter source identity."
             )
         if not (
             source_identity_matches
             or current_identity_matches
-            or identity_differs_only_by_output_marker_retention(
+            or identity_differs_only_in_cached_refilter_fields(
                 previous_filtering_identity,
                 filtering_space.identity,
+                allow_generation_difference=True,
             )
         ):
             raise ValueError(
@@ -1638,27 +1631,24 @@ def _run_marker_only_cached_refilter(
             )
         if (
             previous_artifact.get("gene_filtering_type") != gene_params.filtering_type
-            or previous_artifact.get("gene_filtering_quantile_range")
-            != list(gene_params.quantile_range)
-            or previous_artifact.get("gene_filtering_quantile_columns")
-            != list(gene_params.q_col_name)
             or previous_artifact.get("fixed_gene_list_hash") != filtering_space.gene_hash
             or Path(previous_artifact.get("accepted_bulk_file", "")).resolve()
             != Path(generated_file).resolve()
         ):
             raise ValueError(
                 f'Mixed dataset "{dataset_name}" previous post-filter metadata does not '
-                "match the current quantile settings and accepted H5AD."
+                "match the accepted H5AD and fixed gene list."
             )
         expected_accepted_hash = previous_artifact.get("accepted_bulk_hash")
     elif not rebuild_marker.exists():
         raise ValueError(
             f'Mixed dataset "{dataset_name}" is missing post-filter metadata needed to '
-            "validate a marker-only rebuild. Restore it or use a fresh dataset name."
+            "validate a cached refilter. Restore it or use a fresh dataset name."
         )
 
-    marker_refilter_metadata = {
+    cached_refilter_metadata = {
         "source_filtering_identity_hash": source_identity_hash,
+        "source_generation_identity": source_filtering_identity.get("generation"),
         "protected_output_marker_genes": requested_markers,
         "expected_accepted_bulk_hash": expected_accepted_hash,
     }
@@ -1668,7 +1658,7 @@ def _run_marker_only_cached_refilter(
     if rebuild_marker is None and expected_output.is_file():
         logging.info(
             'Mixed dataset "%s": post-quantile H5AD already exists; skipping '
-            "marker-only refilter.",
+            "cached refilter.",
             dataset_name,
         )
         _register_cached_mixed_outputs(
@@ -1683,7 +1673,7 @@ def _run_marker_only_cached_refilter(
         config=config,
         resolved_params=gene_params,
         filtering_space=filtering_space,
-        marker_refilter_metadata=marker_refilter_metadata,
+        cached_refilter_metadata=cached_refilter_metadata,
     )
     filtered_artifact_identity = json.loads(
         Path(outputs["filtered_bulk_gep_file"])
@@ -1692,15 +1682,7 @@ def _run_marker_only_cached_refilter(
     )["identity"]
     final_genes = _read_gene_list_file(outputs["gene_list_file"])
     refreshed_summary = dict(summary)
-    summary_identity = json.loads(json.dumps(filtering_space.identity, default=str))
-    summary_generation = summary_identity.get("generation", {})
-    if summary_generation.get("simu_method") == "mul":
-        configured_total = summary_generation.get("total_cell_number")
-        summary_generation["configured_total_cell_number"] = configured_total
-        summary_generation["total_cell_number"] = 1
     refreshed_summary.update({
-        "filtering_identity": summary_identity,
-        "filtering_cache_identity": current_identity_hash,
         "fixed_gene_list_hash": filtering_space.gene_hash,
         "fixed_gene_list_file": str(filtering_space.gene_list_file),
         "filtered_bulk_gep_file": outputs["filtered_bulk_gep_file"],
@@ -1712,6 +1694,9 @@ def _run_marker_only_cached_refilter(
         "post_gep_gene_quantile_filter": outputs["post_gep_gene_quantile_filter"],
         "post_gep_marker_refilter": {
             "source_filtering_identity_hash": source_identity_hash,
+            "source_generation_identity_hash": identity_hash(
+                source_filtering_identity.get("generation", {})
+            ),
             "accepted_bulk_hash": filtered_artifact_identity["accepted_bulk_hash"],
             "protected_output_marker_genes": requested_markers,
             "available_output_marker_genes": available_markers,
@@ -2285,6 +2270,13 @@ def run_bulk_simulation(dataset_name: str,
                 n_subgroup=resolved_gep_filtering.n_subgroup,
                 max_samples_per_cancer_type=max_samples_per_cancer_type,
                 filtering_space=filtering_space,
+                allow_cached_post_gep_refilter=(
+                    simu_mode != "simulation_for_stat"
+                    and generated_bulk_gep_was_cached
+                    and resolved_gene_filtering.enabled
+                    and resolved_gene_filtering.filtering_type
+                    == "high_corr_gene_and_quantile_range"
+                ),
                 mixed_candidate_workers=mixed_candidate_workers,
                 mixed_candidate_seed=mixed_candidate_seed,
                 mixed_serial_seed=validate_seed(
@@ -2306,7 +2298,7 @@ def run_bulk_simulation(dataset_name: str,
             logging.info(f"   > GEP file exists: {generated_bulk_gep_fp}")
 
         mixed_result_dir = _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp, dataset_name)
-        marker_refilter_result = _run_marker_only_cached_refilter(
+        marker_refilter_result = _run_cached_post_gep_refilter(
             dataset_name=dataset_name,
             generated_file=generated_bulk_gep_fp,
             fraction_file=bulk_generator.generated_cell_fraction_fp,
@@ -3247,7 +3239,7 @@ def _post_gep_gene_quantile_filter(
     generated_file: str | Path,
     gene_params: ResolvedGeneFilteringParams,
     filtering_space: FixedGeneFilter,
-    marker_refilter_metadata: Dict[str, Any] | None = None,
+    cached_refilter_metadata: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Filter accepted profiles by per-gene D1 quantiles and renormalize."""
     import anndata as ad
@@ -3312,16 +3304,27 @@ def _post_gep_gene_quantile_filter(
         pd.util.hash_pandas_object(bulk_log, index=True).tolist()
     )
     if (
-        marker_refilter_metadata is not None
-        and marker_refilter_metadata.get("expected_accepted_bulk_hash")
-        and marker_refilter_metadata["expected_accepted_bulk_hash"] != bulk_hash
+        cached_refilter_metadata is not None
+        and cached_refilter_metadata.get("expected_accepted_bulk_hash")
+        and cached_refilter_metadata["expected_accepted_bulk_hash"] != bulk_hash
     ):
         raise ValueError(
             "Accepted Mixed H5AD expression changed since the previous filtered output; "
             "refiltering was stopped."
         )
+    artifact_filtering_identity = json.loads(
+        json.dumps(filtering_space.identity, default=str)
+    )
+    if cached_refilter_metadata is not None:
+        source_generation_identity = cached_refilter_metadata.get(
+            "source_generation_identity"
+        )
+        if source_generation_identity is None:
+            artifact_filtering_identity.pop("generation", None)
+        else:
+            artifact_filtering_identity["generation"] = source_generation_identity
     artifact_identity = {
-        "filtering_identity": filtering_space.identity,
+        "filtering_identity": artifact_filtering_identity,
         "gene_filtering_type": gene_params.filtering_type,
         "gene_filtering_quantile_range": list(gene_params.quantile_range),
         "gene_filtering_quantile_columns": list(gene_params.q_col_name),
@@ -3335,12 +3338,15 @@ def _post_gep_gene_quantile_filter(
         "final_gene_list_hash": identity_hash(final_genes),
         "output_definition": "post-gep-G2-row-sum-1e6-log2p1-v1",
     }
-    if marker_refilter_metadata is not None:
-        artifact_identity["marker_only_refilter"] = {
+    if cached_refilter_metadata is not None:
+        artifact_identity["cached_post_gep_refilter"] = {
             "source_filtering_identity_hash":
-                marker_refilter_metadata["source_filtering_identity_hash"],
+                cached_refilter_metadata["source_filtering_identity_hash"],
             "protected_output_marker_genes": list(
-                marker_refilter_metadata["protected_output_marker_genes"]
+                cached_refilter_metadata["protected_output_marker_genes"]
+            ),
+            "source_generation_identity_hash": identity_hash(
+                source_generation_identity or {}
             ),
         }
     output = _build_filtered_h5ad_path(
@@ -4156,7 +4162,7 @@ def _postprocess_fixed_gene_filter(
     generated_file,
     gene_params,
     filtering_space,
-    marker_refilter_metadata=None,
+    cached_refilter_metadata=None,
 ):
     """Export/plot the already fixed space without selecting genes again."""
     import anndata as ad
@@ -4187,7 +4193,7 @@ def _postprocess_fixed_gene_filter(
                 generated_file,
                 gene_params,
                 filtering_space,
-                marker_refilter_metadata=marker_refilter_metadata,
+                cached_refilter_metadata=cached_refilter_metadata,
             )
         )
         if gene_params.plot_pca:
@@ -4332,7 +4338,7 @@ def _run_gene_filtering_postprocess(
     config: SimuConfig,
     resolved_params: ResolvedGeneFilteringParams,
     filtering_space: FixedGeneFilter | None = None,
-    marker_refilter_metadata: Dict[str, Any] | None = None,
+    cached_refilter_metadata: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     if filtering_space is not None:
         return _postprocess_fixed_gene_filter(
@@ -4340,7 +4346,7 @@ def _run_gene_filtering_postprocess(
             generated_bulk_gep_fp,
             resolved_params,
             filtering_space,
-            marker_refilter_metadata=marker_refilter_metadata,
+            cached_refilter_metadata=cached_refilter_metadata,
         )
     outputs: Dict[str, Any] = {
         "filtered_bulk_gep_file": None,

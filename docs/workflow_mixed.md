@@ -603,15 +603,16 @@ given dataset at a time; the rebuild journal is not a concurrency lock.
 
 The same rerun procedure can refresh output-marker retention after updating
 SimuTME. Keep the original YAML unchanged and remove only the post-quantile
-filtered H5AD before rerunning. If that file exists, the marker-only refilter
-is skipped. When it is absent, SimuTME reuses the accepted H5AD only if its
-saved filtering identity differs from the current identity solely in the
-output-marker set, the fixed gene order is unchanged, and every requested
-output marker is present in both the fixed gene list and accepted H5AD. It
-also validates the sample and cell-fraction row order and the stored quantile
-settings. The accepted H5AD, cell fractions, generation caches, and original
-`filtering_metadata.json` remain unchanged. Any other identity or gene-list
-difference fails without starting candidate generation.
+filtered H5AD before rerunning. If that file exists, the cached refilter is
+skipped. When it is absent, generation settings are treated as provenance,
+not refilter inputs; SimuTME reuses the accepted H5AD when all filtering and
+reference identity fields match. The fixed gene order, sample count, and
+cell-fraction rows must still match, and every requested output marker must be
+present in both the fixed gene list and accepted H5AD. The quantile range in
+the current configuration is applied to the cached accepted profiles.
+The accepted H5AD, cell fractions, generation caches, and original
+`filtering_metadata.json` remain unchanged. Any incompatible filtering or
+gene-list difference fails without starting candidate generation.
 
 By default, the fixed list G is shared by normalization, optional per-gene
 range checks, reference-only GEP-filtering PCA, and accepted-profile export.

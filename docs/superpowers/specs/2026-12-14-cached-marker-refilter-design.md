@@ -29,14 +29,15 @@ No new YAML fields, command-line flags, or dataset names are required.
 ## Reuse Eligibility
 
 The workflow may reuse an accepted H5AD when its saved filtering identity and
-the current identity differ only in `always_keep_output_marker_genes`.
-All other identity fields must match exactly, including the generation
-identity, reference identity, quantile and GEP-filtering settings, and fixed
-gene-list hash.
-The saved summary's gene-filtering type and quantile range, plus the existing
-filtered-artifact metadata's q-column names and output path, must also match
-the current configuration. This path does not combine a marker-list update
-with other filtering changes.
+the current identity differ only in generation provenance and/or
+`always_keep_output_marker_genes`. Generation settings, including seeds, do
+not affect post-GEP filtering and are not regenerated. All filtering identity
+fields must match exactly, including reference identity, GEP-filtering
+settings, and fixed gene-list hash.
+The saved summary's gene-filtering type and filtered-output path must match.
+When the filtered H5AD is removed, the current `gene_filtering_quantile_range`
+is used, so the range may be changed in the same way as a normal post-GEP
+quantile rebuild.
 
 Before re-filtering:
 
@@ -49,8 +50,9 @@ Before re-filtering:
 5. Require accepted sample IDs and order to match the corresponding cell
    fraction rows.
 
-Any failed check, or any identity difference beyond the output-marker set,
-fails with an actionable error and does not start Mixed candidate generation.
+Any failed check, or any filtering-identity difference beyond the output-marker
+set, fails with an actionable error and does not start Mixed candidate
+generation. Generation differences are ignored for this post-GEP operation.
 
 ## Refilter Stage
 
@@ -73,8 +75,8 @@ derivatives using the existing `post_gep_quantile_backups` rebuild mechanism,
 then write a fresh filtered H5AD at the same configured output path, gene list,
 artifact metadata, and refreshed summary. Keep `filtering_metadata.json` as
 immutable provenance for the original generation identity; record that source
-identity and the current protected-marker set in the new post-filter artifact
-metadata and summary.
+generation identity and the current protected-marker set in the new post-filter
+artifact metadata and summary.
 
 ## Scope Boundaries
 
@@ -89,12 +91,15 @@ metadata and summary.
 
 Tests must verify:
 
-- A marker-only identity difference with an unchanged ordered G is reusable.
-- Any other filtering or generation identity difference fails before
-  candidate generation.
+- Differences limited to generation provenance and output-marker retention
+  with an unchanged ordered G are reusable.
+- Any other filtering identity difference fails before candidate generation;
+  generation differences are ignored for this post-GEP operation.
+- Removing the filtered H5AD permits the current quantile range to be applied;
+  leaving it in place skips the post-filter step without overwriting it.
 - All 83 requested output markers are checked against the accepted H5AD and
   fixed gene list; missing markers produce an explicit failure.
-- The marker-only rebuild retains sample IDs, order, observation metadata, and
+- The cached rebuild retains sample IDs, order, observation metadata, and
   cell fractions, while leaving the accepted H5AD bytes unchanged.
 - Newly protected markers are included in the post-filter gene list even when
   they fail the quantile criterion, and no gene outside G is included.

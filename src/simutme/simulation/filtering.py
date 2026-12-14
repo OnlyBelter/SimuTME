@@ -13,6 +13,7 @@ from sklearn.decomposition import PCA
 from ..utility import safe_pca_transform
 
 logger = logging.getLogger(__name__)
+_IDENTITY_MISSING = object()
 WORKFLOW_VERSION = "correlation-first-v1"
 NORMALIZATION_VERSION = "subset-row-sum-1e6-log2p1-v1"
 SUPPORTED_GEP_FILTERING_METHODS = ("median_gep", "mean_gep", "mgep", "linear_mmd")
@@ -173,19 +174,73 @@ def validate_metadata(path, expected):
     return metadata
 
 
-def identity_differs_only_by_output_marker_retention(existing, expected):
-    """Return whether identities differ solely in the output-marker set."""
+def identity_differs_only_in_cached_refilter_fields(
+    existing, expected, *, allow_generation_difference=False,
+):
+    """Return whether differences are limited to refilter-irrelevant identity fields."""
     if not isinstance(existing, dict) or not isinstance(expected, dict) or existing == expected:
         return False
     existing_base = dict(existing)
     expected_base = dict(expected)
-    existing_markers = existing_base.pop("always_keep_output_marker_genes", None)
-    expected_markers = expected_base.pop("always_keep_output_marker_genes", None)
-    return existing_base == expected_base and existing_markers != expected_markers
+    ignored_keys = ["always_keep_output_marker_genes"]
+    if allow_generation_difference:
+        ignored_keys.append("generation")
+    differences = False
+    for key in ignored_keys:
+        existing_value = existing_base.pop(key, None)
+        expected_value = expected_base.pop(key, None)
+        differences = differences or existing_value != expected_value
+    return differences and existing_base == expected_base
 
 
-def validate_metadata_allowing_marker_retention_change(path, expected):
-    """Accept a cache identity change limited to output-marker retention."""
+def _identity_differences(
+    existing, expected, prefix="", *, allow_generation_difference=False,
+):
+    if isinstance(existing, dict) and isinstance(expected, dict):
+        for key in sorted(set(existing) | set(expected), key=str):
+            if not prefix and (
+                key == "always_keep_output_marker_genes"
+                or (allow_generation_difference and key == "generation")
+            ):
+                continue
+            path = f"{prefix}.{key}" if prefix else str(key)
+            saved = existing.get(key, _IDENTITY_MISSING)
+            current = expected.get(key, _IDENTITY_MISSING)
+            if saved is _IDENTITY_MISSING or current is _IDENTITY_MISSING:
+                yield path, saved, current
+            else:
+                yield from _identity_differences(
+                    saved,
+                    current,
+                    path,
+                    allow_generation_difference=allow_generation_difference,
+                )
+    elif existing != expected:
+        yield prefix or "<root>", existing, expected
+
+
+def _identity_value_preview(value):
+    if value is _IDENTITY_MISSING:
+        text = "<missing>"
+    elif not isinstance(value, (dict, list, tuple)):
+        text = repr(value)
+    elif isinstance(value, dict):
+        keys = sorted(map(str, value))
+        text = f"<mapping keys={keys[:5]!r}, count={len(keys)}>"
+    elif len(value) <= 6:
+        text = repr(value)
+    else:
+        text = (
+            f"<{type(value).__name__} count={len(value)}, "
+            f"first={value[:3]!r}, last={value[-1:]!r}>"
+        )
+    return text if len(text) <= 180 else f"{text[:177]}..."
+
+
+def validate_metadata_for_cached_refilter(
+    path, expected, *, allow_generation_difference=False,
+):
+    """Accept refilter reuse when only explicitly irrelevant identity fields differ."""
     path = Path(path)
     try:
         metadata = json.loads(path.read_text(encoding="utf-8"))
@@ -198,10 +253,35 @@ def validate_metadata_allowing_marker_retention_change(path, expected):
     identity = metadata.get("identity")
     if identity == expected:
         return metadata, False
-    if identity_differs_only_by_output_marker_retention(identity, expected):
+    if identity_differs_only_in_cached_refilter_fields(
+        identity,
+        expected,
+        allow_generation_difference=allow_generation_difference,
+    ):
         return metadata, True
+
+    differences = list(
+        _identity_differences(
+            identity,
+            expected,
+            allow_generation_difference=allow_generation_difference,
+        )
+    )
+    detail_lines = [
+        f"{key}: saved={_identity_value_preview(saved)}, "
+        f"current={_identity_value_preview(current)}"
+        for key, saved, current in differences[:50]
+    ]
+    if len(differences) > len(detail_lines):
+        detail_lines.append(f"... and {len(differences) - len(detail_lines)} more difference(s)")
+    details = "; ".join(detail_lines) or "identity is not a mapping"
+    logger.error(
+        "Incompatible filtering metadata at %s. Identity differences: %s",
+        path,
+        details,
+    )
     raise ValueError(
-        f"Incompatible filtering metadata: {path}. "
+        f"Incompatible filtering metadata: {path}. Identity differences: {details}. "
         "Use a new dataset name/output location; old artifacts are not overwritten."
     )
 
