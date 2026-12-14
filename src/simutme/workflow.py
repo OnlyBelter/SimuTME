@@ -1,8 +1,5 @@
 import json
 import os
-import re
-import shutil
-import uuid
 import yaml
 import logging
 import numpy as np
@@ -50,6 +47,42 @@ from .simulation.filtering import (
     normalize_cancer_type_overrides, validate_cancer_type_pca_target,
     validate_gep_filtering_method, write_metadata,
 )
+
+# Preserve existing workflow imports while keeping helper implementations focused.
+from ._workflow_config_helpers import (
+    _resolve_pca_sample_counts,
+    _read_gene_list_file,
+    _resolve_quantile_triplet,
+    _format_quantile_label,
+    _resolve_quantile_col_names,
+    _parse_pca_component_value,
+    _resolve_mixed_sct_loading_mode,
+    _resolve_positive_float,
+)
+from ._workflow_pca_helpers import (
+    _nested_pca_sample_indices,
+    _comparison_plot_inputs,
+    _pca_batch_slices,
+    _export_pca_gene_loadings,
+)
+from ._workflow_reporting import (
+    _build_mixed_dataset_summary as _build_mixed_summary_impl,
+    _write_statistics_summary,
+    _write_mixed_n_base_distribution,
+)
+from ._workflow_artifacts import (
+    _safe_filename,
+    _build_filtered_h5ad_path,
+    _post_gep_rebuild_marker_path,
+    _write_json_atomically,
+)
+from ._workflow_post_gep import (
+    _post_gep_gene_quantile_filter as _filter_post_gep_quantiles,
+    _post_gep_rebuild_artifacts as _collect_post_gep_rebuild_artifacts,
+    _prepare_post_gep_quantile_rebuild as _prepare_post_gep_rebuild,
+    _run_cached_post_gep_refilter as _cached_post_gep_refilter_impl,
+)
+
 
 AUTO_INCREMENTAL_PCA_SAMPLE_THRESHOLD = 50_000
 
@@ -733,51 +766,6 @@ def _resolve_dataset_override(
     return default
 
 
-def _resolve_pca_sample_counts(value: Any, dataset_name: str, configured_n_samples: Any) -> Tuple[int, ...] | None:
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        raise ValueError(
-            f'"n_sample_for_pca" for Mixed dataset "{dataset_name}" must be a positive integer or a list of positive integers.'
-        )
-    if isinstance(value, int):
-        counts = [value]
-    elif isinstance(value, (list, tuple)):
-        counts = list(value)
-    else:
-        raise ValueError(
-            f'"n_sample_for_pca" for Mixed dataset "{dataset_name}" must be a positive integer or a list of positive integers.'
-        )
-    if not counts:
-        raise ValueError(f'"n_sample_for_pca" cannot be an empty list for Mixed dataset "{dataset_name}".')
-    if any(isinstance(count, bool) or not isinstance(count, int) or count <= 0 for count in counts):
-        raise ValueError(
-            f'"n_sample_for_pca" for Mixed dataset "{dataset_name}" must contain only positive integers.'
-        )
-    if len(set(counts)) != len(counts):
-        raise ValueError(f'"n_sample_for_pca" contains duplicate values for Mixed dataset "{dataset_name}".')
-    if isinstance(configured_n_samples, bool) or not isinstance(configured_n_samples, int) or configured_n_samples <= 0:
-        raise ValueError(
-            f'Mixed dataset "{dataset_name}" must define a positive integer "n_samples" when PCA sample counts are set.'
-        )
-    oversized = [count for count in counts if count > configured_n_samples]
-    if oversized:
-        raise ValueError(
-            f'"n_sample_for_pca" values {oversized} exceed n_samples={configured_n_samples} '
-            f'for Mixed dataset "{dataset_name}".'
-        )
-    return tuple(counts)
-
-
-def _read_gene_list_file(file_path: str | Path) -> List[str]:
-    gene_df = pd.read_csv(file_path)
-    if "gene_name" in gene_df.columns:
-        return gene_df["gene_name"].dropna().astype(str).tolist()
-    if gene_df.shape[1] == 1:
-        return gene_df.iloc[:, 0].dropna().astype(str).tolist()
-    raise ValueError(f"Gene list file must contain a gene_name column: {file_path}")
-
-
 def _resolve_reusable_high_corr_gene_file(
     file_path: str | Path | None,
     context: str,
@@ -794,60 +782,6 @@ def _resolve_reusable_high_corr_gene_file(
         normalized,
     )
     return None
-
-
-def _resolve_quantile_triplet(values: Any, field_name: str) -> List[float] | None:
-    if values in (None, ""):
-        return None
-    if isinstance(values, str):
-        raise ValueError(f'"{field_name}" must be a 3-value list, not a string.')
-    resolved = [float(value) for value in list(values)]
-    if len(resolved) != 3:
-        raise ValueError(f'"{field_name}" must contain exactly three values.')
-    return resolved
-
-
-def _format_quantile_label(value: float) -> str:
-    return f"{int(value * 1000) / 10:g}"
-
-
-def _resolve_quantile_col_names(q_col_name: Any, quantile_range: List[float] | None, field_name: str) -> List[str] | None:
-    if q_col_name in (None, ""):
-        if quantile_range is None:
-            return None
-        return [f"q_{_format_quantile_label(value)}" for value in quantile_range]
-    if isinstance(q_col_name, str):
-        resolved = [q_col_name]
-    else:
-        resolved = [str(value) for value in list(q_col_name)]
-    if quantile_range is not None and len(resolved) != len(quantile_range):
-        raise ValueError(f'"{field_name}" must have the same length as the quantile range.')
-    return resolved
-
-
-def _parse_pca_component_value(value: Any) -> int | float:
-    if isinstance(value, (int, float)):
-        return value
-    text = str(value).strip()
-    return float(text) if "." in text else int(text)
-
-
-def _resolve_mixed_sct_loading_mode(value: Any, context: str) -> Literal["auto", "eager", "lazy"]:
-    resolved = str(value).strip().lower()
-    allowed = {"auto", "eager", "lazy"}
-    if resolved not in allowed:
-        raise ValueError(
-            f'Invalid "mixed_sct_loading_mode" for {context}: {value!r}. '
-            f'Expected one of {sorted(allowed)}.'
-        )
-    return resolved
-
-
-def _resolve_positive_float(value: Any, field_name: str, context: str) -> float:
-    resolved = float(value)
-    if resolved <= 0:
-        raise ValueError(f'Invalid "{field_name}" for {context}: {value!r}. Expected a positive number.')
-    return resolved
 
 
 def _resolve_filtering_ref_types(
@@ -1501,229 +1435,20 @@ def _run_cached_post_gep_refilter(
     filtering_space,
     bulk_generator,
 ):
-    """Refresh post-GEP outputs from an accepted Mixed H5AD without regeneration."""
-    if not getattr(bulk_generator, "_cached_refilter_identity_reuse", False):
-        return None
-    if gene_params.filtering_type != "high_corr_gene_and_quantile_range":
-        raise ValueError(
-            f'Mixed dataset "{dataset_name}" has an incompatible cached identity change, '
-            "but its gene-filtering mode is not high_corr_gene_and_quantile_range."
-        )
-
-    result_dir = Path(filtering_space.result_dir)
-    summary_path = result_dir / "mixed_dataset_summary.json"
-    metadata_path = result_dir / "filtering_metadata.json"
-    try:
-        summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        source_filtering_identity = bulk_generator._cached_refilter_source_filtering_identity
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, AttributeError, TypeError) as exc:
-        raise ValueError(
-            f'Mixed dataset "{dataset_name}" cannot reuse its accepted H5AD without '
-            "readable filtering metadata and a completed summary."
-        ) from exc
-
-    if not isinstance(source_filtering_identity, dict) or (
-        metadata.get("identity") != source_filtering_identity
-    ):
-        raise ValueError(
-            f'Mixed dataset "{dataset_name}" has inconsistent source filtering metadata.'
-        )
-    source_identity_hash = identity_hash(source_filtering_identity)
-    requested_markers = list(gene_params.output_marker_genes or ())
-    marker_identity = filtering_space.identity.get(
-        "always_keep_output_marker_genes", {}
+    """Refresh post-GEP outputs without regenerating Mixed profiles."""
+    return _cached_post_gep_refilter_impl(
+        dataset_name, generated_file, fraction_file, n_samples, config,
+        gene_params, filtering_space, bulk_generator,
+        register_outputs=_register_cached_mixed_outputs,
+        run_postprocess=_run_gene_filtering_postprocess,
+        hash_identity=identity_hash,
+        filtered_path=_build_filtered_h5ad_path,
+        marker_path=_post_gep_rebuild_marker_path,
+        identity_is_compatible=identity_differs_only_in_cached_refilter_fields,
+        prepare_rebuild=_prepare_post_gep_quantile_rebuild,
+        read_gene_list=_read_gene_list_file,
+        write_json=_write_json_atomically,
     )
-    available_markers = list(marker_identity.get("available", ()))
-    missing_from_fixed = sorted(set(requested_markers) - set(filtering_space.genes))
-    missing_from_reference = sorted(set(requested_markers) - set(available_markers))
-    if missing_from_fixed or missing_from_reference:
-        missing = sorted(set(missing_from_fixed) | set(missing_from_reference))
-        raise ValueError(
-            f'Mixed dataset "{dataset_name}" cannot retain all requested output markers; '
-            f"markers absent from the fixed gene set or shared references: {missing}."
-        )
-
-    expected_output = _build_filtered_h5ad_path(
-        generated_file, gene_params.filtering_type, gene_params.filtered_dataset_postfix
-    )
-    recorded_output = summary.get("filtered_bulk_gep_file")
-    if (
-        summary.get("dataset_type") != "Mixed"
-        or summary.get("generated_bulk_gep_file") != str(generated_file)
-        or summary.get("generated_cell_fraction_file") != str(fraction_file)
-        or summary.get("generated_n_samples") != n_samples
-        or summary.get("gene_filtering_enabled") is not True
-        or summary.get("gene_filtering_type") != gene_params.filtering_type
-        or not recorded_output
-        or Path(recorded_output).resolve() != expected_output.resolve()
-        or summary.get("fixed_gene_list_hash") != filtering_space.gene_hash
-    ):
-        raise ValueError(
-            f'Mixed dataset "{dataset_name}" summary does not match the accepted '
-            "H5AD and current post-GEP filter configuration."
-        )
-
-    previous_refilter = summary.get("post_gep_marker_refilter") or {}
-    summary_identity_hash = summary.get("filtering_cache_identity")
-    if (
-        summary_identity_hash != source_identity_hash
-        and previous_refilter.get("source_filtering_identity_hash") != source_identity_hash
-    ):
-        raise ValueError(
-            f'Mixed dataset "{dataset_name}" summary does not record the source '
-            "filtering identity for this cached refilter."
-        )
-
-    rebuild_marker = _post_gep_rebuild_marker_path(result_dir)
-    if expected_output.is_file() and not rebuild_marker.exists():
-        logging.info(
-            'Mixed dataset "%s": post-quantile H5AD already exists; skipping '
-            "cached refilter. Remove that filtered H5AD to rebuild it.",
-            dataset_name,
-        )
-        _register_cached_mixed_outputs(
-            config, dataset_name, generated_file, fraction_file, result_dir, summary
-        )
-        return str(generated_file)
-
-    filtered_metadata_path = expected_output.with_suffix(".metadata.json")
-    expected_accepted_hash = previous_refilter.get("accepted_bulk_hash")
-    if filtered_metadata_path.is_file():
-        try:
-            previous_artifact = json.loads(
-                filtered_metadata_path.read_text(encoding="utf-8")
-            )["identity"]
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise ValueError(
-                f'Mixed dataset "{dataset_name}" previous post-filter metadata is '
-                "unreadable; refusing to reuse the accepted H5AD."
-            ) from exc
-        previous_filtering_identity = previous_artifact.get("filtering_identity")
-        source_identity_matches = previous_filtering_identity == source_filtering_identity
-        current_identity_matches = previous_filtering_identity == filtering_space.identity
-        previous_refilter_identity = (
-            previous_artifact.get("cached_post_gep_refilter")
-            or previous_artifact.get("marker_only_refilter")
-            or {}
-        )
-        if (
-            previous_refilter_identity
-            and previous_refilter_identity.get("source_filtering_identity_hash")
-            != source_identity_hash
-        ):
-            raise ValueError(
-                f'Mixed dataset "{dataset_name}" post-filter metadata has an '
-                "incompatible cached-refilter source identity."
-            )
-        if not (
-            source_identity_matches
-            or current_identity_matches
-            or identity_differs_only_in_cached_refilter_fields(
-                previous_filtering_identity,
-                filtering_space.identity,
-                allow_generation_difference=True,
-            )
-        ):
-            raise ValueError(
-                f'Mixed dataset "{dataset_name}" previous post-filter metadata has an '
-                "incompatible filtering identity."
-            )
-        if (
-            previous_artifact.get("gene_filtering_type") != gene_params.filtering_type
-            or previous_artifact.get("fixed_gene_list_hash") != filtering_space.gene_hash
-            or Path(previous_artifact.get("accepted_bulk_file", "")).resolve()
-            != Path(generated_file).resolve()
-        ):
-            raise ValueError(
-                f'Mixed dataset "{dataset_name}" previous post-filter metadata does not '
-                "match the accepted H5AD and fixed gene list."
-            )
-        expected_accepted_hash = previous_artifact.get("accepted_bulk_hash")
-    elif not rebuild_marker.exists():
-        raise ValueError(
-            f'Mixed dataset "{dataset_name}" is missing post-filter metadata needed to '
-            "validate a cached refilter. Restore it or use a fresh dataset name."
-        )
-
-    cached_refilter_metadata = {
-        "source_filtering_identity_hash": source_identity_hash,
-        "source_generation_identity": source_filtering_identity.get("generation"),
-        "protected_output_marker_genes": requested_markers,
-        "expected_accepted_bulk_hash": expected_accepted_hash,
-    }
-    rebuild_marker = _prepare_post_gep_quantile_rebuild(
-        dataset_name, generated_file, gene_params, filtering_space
-    )
-    if rebuild_marker is None and expected_output.is_file():
-        logging.info(
-            'Mixed dataset "%s": post-quantile H5AD already exists; skipping '
-            "cached refilter.",
-            dataset_name,
-        )
-        _register_cached_mixed_outputs(
-            config, dataset_name, generated_file, fraction_file, result_dir, summary
-        )
-        return str(generated_file)
-
-    outputs = _run_gene_filtering_postprocess(
-        dataset_name=dataset_name,
-        generated_bulk_gep_fp=generated_file,
-        params=config._dataset_definitions.get(dataset_name, {}),
-        config=config,
-        resolved_params=gene_params,
-        filtering_space=filtering_space,
-        cached_refilter_metadata=cached_refilter_metadata,
-    )
-    filtered_artifact_identity = json.loads(
-        Path(outputs["filtered_bulk_gep_file"])
-        .with_suffix(".metadata.json")
-        .read_text(encoding="utf-8")
-    )["identity"]
-    final_genes = _read_gene_list_file(outputs["gene_list_file"])
-    refreshed_summary = dict(summary)
-    refreshed_summary.update({
-        "fixed_gene_list_hash": filtering_space.gene_hash,
-        "fixed_gene_list_file": str(filtering_space.gene_list_file),
-        "filtered_bulk_gep_file": outputs["filtered_bulk_gep_file"],
-        "filtered_n_samples": n_samples,
-        "filtered_n_genes": len(final_genes),
-        "removed_n_genes": len(filtering_space.genes) - len(final_genes),
-        "filtered_gene_count": len(final_genes),
-        "gene_list_file": outputs["gene_list_file"],
-        "post_gep_gene_quantile_filter": outputs["post_gep_gene_quantile_filter"],
-        "post_gep_marker_refilter": {
-            "source_filtering_identity_hash": source_identity_hash,
-            "source_generation_identity_hash": identity_hash(
-                source_filtering_identity.get("generation", {})
-            ),
-            "accepted_bulk_hash": filtered_artifact_identity["accepted_bulk_hash"],
-            "protected_output_marker_genes": requested_markers,
-            "available_output_marker_genes": available_markers,
-        },
-    })
-    refreshed_summary.pop("status", None)
-    for field_name in (
-        "post_gep_quantile_pca_model_file",
-        "post_gep_quantile_pca_data_file",
-        "post_gep_quantile_pca_plot_file",
-        "post_gep_quantile_pca_runs",
-    ):
-        if field_name in outputs:
-            refreshed_summary[field_name] = outputs[field_name]
-    _write_json_atomically(summary_path, refreshed_summary)
-    if rebuild_marker is not None:
-        rebuild_marker.unlink()
-
-    _register_cached_mixed_outputs(
-        config, dataset_name, generated_file, fraction_file, result_dir, refreshed_summary
-    )
-    logging.info(
-        'Mixed dataset "%s": rebuilt post-quantile output from the accepted H5AD; '
-        "no Mixed profiles were regenerated.",
-        dataset_name,
-    )
-    return str(generated_file)
 
 
 def run_bulk_simulation(dataset_name: str,
@@ -1827,7 +1552,7 @@ def run_bulk_simulation(dataset_name: str,
                 '"sampling_method_prop: dirichlet".'
             )
 
-    # 1. Initialize generator
+    # Resolve shared inputs before dispatching to SCT or Mixed generation.
     simu_bulk_dir = Path(config.simu_bulk_dir)
     n_sc_datasets, n_base = _resolve_output_dir_naming_metadata(
         dataset_name=dataset_name,
@@ -1846,727 +1571,683 @@ def run_bulk_simulation(dataset_name: str,
             )
         else:
             logging.info(f"   > n_base: {n_base}")
-    if dataset_type == 'sct':  # single-cell-type dataset
-        logging.info(f"   > Using Single-Cell-Type GEP Generation for {dataset_name}")
-        resolved_selected_subtypes = _resolve_selected_subtypes_by_cell_type(
-            params=params,
-            config=config,
+    if dataset_type == 'sct':
+        return _run_sct_simulation(
+            dataset_name, params, config, n_base, n_sc_datasets,
+            simu_bulk_dir, resolved_stratify,
         )
-        if resolved_selected_subtypes:
-            logging.info(f"   > selected_subtypes_by_cell_type: {resolved_selected_subtypes}")
-        if 'sampling_method_gep' not in params:
-            raise ValueError(
-                f'Missing "sampling_method_gep" for SCT dataset "{dataset_name}". '
-                'Please set params["sampling_method_gep"] explicitly to "random" or "n_neighbors".'
-            )
-        sampling_method_gep = params.get('sampling_method_gep')
-        neighbor_sampling_scheme = _resolve_neighbor_sampling_scheme(params)
-        max_cells_per_cell_type = validate_cell_cap(
-            params.get("max_cells_per_cell_type", 15000),
-            sampling_method_gep, neighbor_sampling_scheme,
-        )
-        logging.info(f"   > neighbor_sampling_scheme: {neighbor_sampling_scheme}")
+    return _run_mixed_simulation(
+        dataset_name, params, config, log_file_path, simu_mode, max_batches,
+        max_samples_per_cancer_type, configured_cell_prop_prior,
+        mixed_candidate_workers, mixed_candidate_seed, dirichlet_only_keys,
+        simu_bulk_dir, n_sc_datasets, n_base, resolved_stratify,
+    )
 
-        sc_dataset_dir = simu_bulk_dir / (
-            f'generated_sct_dataset_{n_sc_datasets}ds_{_n_base_output_tag(n_base)}_all_subtypes'
+
+def _run_sct_simulation(
+    dataset_name, params, config, n_base, n_sc_datasets,
+    simu_bulk_dir, resolved_stratify,
+):
+    """Generate and register an SCT dataset and its optional outputs."""
+    logging.info(f"   > Using Single-Cell-Type GEP Generation for {dataset_name}")
+    resolved_selected_subtypes = _resolve_selected_subtypes_by_cell_type(
+        params=params,
+        config=config,
+    )
+    if resolved_selected_subtypes:
+        logging.info(f"   > selected_subtypes_by_cell_type: {resolved_selected_subtypes}")
+    if 'sampling_method_gep' not in params:
+        raise ValueError(
+            f'Missing "sampling_method_gep" for SCT dataset "{dataset_name}". '
+            'Please set params["sampling_method_gep"] explicitly to "random" or "n_neighbors".'
         )
-        sct_generator = SingleCellTypeGEPGenerator(
-            simu_bulk_dir=sc_dataset_dir,
-            cell_type2subtype=config.cell_type2subtypes,
-            sc_dataset_ids=config.sc_dataset_ids,
-            cancer_cell_dataset_ids=params.get('cancer_cell_dataset_ids', None),
-            non_cancer_cell_dataset_ids=params.get('non_cancer_cell_dataset_ids', None),
-            stratify_by_dataset=resolved_stratify,
-            selected_subtypes_by_cell_type=resolved_selected_subtypes,
-            stratify_seed=config.sorted_bulk_imputation_seed,
-            bulk_dataset_name=dataset_name,
-            merged_sc_dataset_file_path=config.merged_sc_dataset_file_path,
-            zero_ratio_threshold=params.get('zero_ratio_threshold', 0.97),
-            cell_type_col_name=params.get('cell_type_col', 'cell_type'),
-            subtype_col_name=params.get('cell_subtype_col', 'cell_subtype'),
-            output_types=config.output_types,
-            sampling_method_gep=sampling_method_gep,
-        )
-        generated_sct_fp = sct_generator.generated_bulk_gep_fp
-        if not generated_sct_fp.exists():
-            if isinstance(n_base, ResolvedNBaseValues):
-                n_base_for_sampling = list(n_base.values)
-                n_base_seed = n_base.seed
-            else:
-                n_base_for_sampling = n_base
-                n_base_seed = config.n_base_seed
-            sct_sampling_seed = validate_seed(
-                _resolve_dataset_override(
-                    params, config, "sct_sampling_seed",
-                    getattr(config, "sct_sampling_seed", None),
-                ),
-                "sct_sampling_seed",
-            )
-            seed_options = (
-                {} if sct_sampling_seed is None else {"sct_sampling_seed": sct_sampling_seed}
-            )
-            sct_generator.generate_samples(n_sample_each_cell_type=params['n_samples'],
-                                           sample_type='positive',
-                                           simu_method='ave',  # average multiple cells to get one sct GEP
-                                           sep_by_patient=False,
-                                           n_base_for_positive_samples=n_base_for_sampling,
-                                           n_base_seed=n_base_seed,
-                                           sampling_method=sampling_method_gep, # sampling method for finding single cells
-                                           neighbor_sampling_scheme=neighbor_sampling_scheme,
-                                           max_cells_per_cell_type=max_cells_per_cell_type,
-                                           **seed_options,
-                                           )
-            logging.info(f"   > Single-Cell-Type Dataset Generation Completed for {dataset_name}")
+    sampling_method_gep = params.get('sampling_method_gep')
+    neighbor_sampling_scheme = _resolve_neighbor_sampling_scheme(params)
+    max_cells_per_cell_type = validate_cell_cap(
+        params.get("max_cells_per_cell_type", 15000),
+        sampling_method_gep, neighbor_sampling_scheme,
+    )
+    logging.info(f"   > neighbor_sampling_scheme: {neighbor_sampling_scheme}")
+
+    sc_dataset_dir = simu_bulk_dir / (
+        f'generated_sct_dataset_{n_sc_datasets}ds_{_n_base_output_tag(n_base)}_all_subtypes'
+    )
+    sct_generator = SingleCellTypeGEPGenerator(
+        simu_bulk_dir=sc_dataset_dir,
+        cell_type2subtype=config.cell_type2subtypes,
+        sc_dataset_ids=config.sc_dataset_ids,
+        cancer_cell_dataset_ids=params.get('cancer_cell_dataset_ids', None),
+        non_cancer_cell_dataset_ids=params.get('non_cancer_cell_dataset_ids', None),
+        stratify_by_dataset=resolved_stratify,
+        selected_subtypes_by_cell_type=resolved_selected_subtypes,
+        stratify_seed=config.sorted_bulk_imputation_seed,
+        bulk_dataset_name=dataset_name,
+        merged_sc_dataset_file_path=config.merged_sc_dataset_file_path,
+        zero_ratio_threshold=params.get('zero_ratio_threshold', 0.97),
+        cell_type_col_name=params.get('cell_type_col', 'cell_type'),
+        subtype_col_name=params.get('cell_subtype_col', 'cell_subtype'),
+        output_types=config.output_types,
+        sampling_method_gep=sampling_method_gep,
+    )
+    generated_sct_fp = sct_generator.generated_bulk_gep_fp
+    if not generated_sct_fp.exists():
+        if isinstance(n_base, ResolvedNBaseValues):
+            n_base_for_sampling = list(n_base.values)
+            n_base_seed = n_base.seed
         else:
-            logging.info(f"   > Single-Cell-Type GEP file exists: {generated_sct_fp}")
-        current_sct_output_path = generated_sct_fp
-        imputed_sct_fp = None
-        if params.get('apply_sorted_bulk_imputation', False):
-            imputed_sct_fp = _run_sorted_bulk_imputation_for_sct_dataset(
-                dataset_name=dataset_name,
-                generated_sct_fp=generated_sct_fp,
-                params=params,
-                config=config,
-            )
-            current_sct_output_path = imputed_sct_fp
-            logging.info("   > Recorded imputed SCT dataset for %s: %s", dataset_name, imputed_sct_fp)
-        config._generated_sct_outputs[dataset_name] = {
-            "original": generated_sct_fp,
-            "sorted_bulk_imputed": imputed_sct_fp,
-        }
-        _run_sample_diversity_for_sct_dataset(
-            dataset_name=dataset_name,
-            params=params,
-            config=config,
-            sct_dataset_file_path=current_sct_output_path,
-        )
-        return str(current_sct_output_path)
-    else:  # mixed bulk GEPs
-        logging.info(f"   > Using Bulk GEP (with Mixed Cell Type) Generation for Dataset {dataset_name}")
-        if simu_mode == "simulation_for_stat":
-            _register_statistics_inputs(dataset_name, params, config)
-        resolved_sct_dataset_file_path = _resolve_mixed_sct_dataset_path(
-            dataset_name=dataset_name,
-            params=params,
-            config=config,
-        )
-        n_base_values_for_distribution = None
-        n_base_assignment_file = None
-        if (simu_mode != "simulation_for_stat"
-                and isinstance(n_base, ResolvedNBaseValues) and len(n_base.values) >= 2):
-            referenced_dataset_name = str(
-                params["sct_reference"]["dataset_name"]
-            ).strip()
-            original_sct_file = config._generated_sct_outputs[
-                referenced_dataset_name
-            ]["original"]
-            if original_sct_file in (None, ""):
-                raise ValueError(
-                    f'Mixed dataset "{dataset_name}" cannot find the original generated '
-                    f'SCT file for "{referenced_dataset_name}" to resolve its n_base assignment.'
-                )
-            n_base_values_for_distribution = list(n_base.values)
-            n_base_assignment_file = _build_sct_n_base_assignment_path(original_sct_file)
-        resolved_cell_type2subtypes = _resolve_dataset_override(
-            params,
-            config,
-            "cell_type2subtypes",
-            config.cell_type2subtypes,
-        )
-        resolved_total_rna_coefficient = _resolve_dataset_override(
-            params,
-            config,
-            "total_rna_coefficient",
-            config.total_rna_coefficient,
-        )
-        resolved_gep_filtering = _resolve_gep_filtering_params(
-            dataset_name=dataset_name,
-            params=params,
-            config=config,
-        )
-        if max_samples_per_cancer_type is not None and (
-            not resolved_gep_filtering.enabled
-            or resolved_gep_filtering.filtering_method != "median_gep"
-            or not resolved_gep_filtering.filtering_in_pca_space
-            or resolved_gep_filtering.n_subgroup is None
-        ):
-            raise ValueError(
-                '"max_samples_per_cancer_type" requires enabled PCA-space median_gep '
-                'filtering with n_subgroup.'
-            )
-        if simu_mode == "simulation_for_stat" and (
-            not resolved_gep_filtering.enabled
-            or resolved_gep_filtering.filtering_method != "median_gep"
-            or not resolved_gep_filtering.filtering_in_pca_space
-            or resolved_gep_filtering.n_subgroup is None
-        ):
-            raise ValueError(
-                'simulation_for_stat requires enabled PCA-space median_gep filtering '
-                'with n_subgroup.'
-            )
-        resolved_gene_filtering = _resolve_gene_filtering_params(
-            dataset_name=dataset_name,
-            params=params,
-            config=config,
-        )
-        if resolved_gep_filtering.enabled:
-            filtering_str = f'with_filtering_{resolved_gep_filtering.gep_filtering_quantile[1]}'
-        else:
-            filtering_str = 'no_filtering'
-        if not 'sampling_method_prop' in params:
-            logging.info("   > Warning: 'sampling_method_prop' not specified in params, defaulting to 'segment'")
-            sampling_method_prop = 'segment'
-        else:
-            sampling_method_prop = params.get('sampling_method_prop')
-        calculate_gene_cell_prop_correlation = bool(
+            n_base_for_sampling = n_base
+            n_base_seed = config.n_base_seed
+        sct_sampling_seed = validate_seed(
             _resolve_dataset_override(
-                params,
-                config,
-                "calculate_gene_cell_prop_correlation",
-                getattr(config, "calculate_gene_cell_prop_correlation", False),
+                params, config, "sct_sampling_seed",
+                getattr(config, "sct_sampling_seed", None),
+            ),
+            "sct_sampling_seed",
+        )
+        seed_options = (
+            {} if sct_sampling_seed is None else {"sct_sampling_seed": sct_sampling_seed}
+        )
+        sct_generator.generate_samples(n_sample_each_cell_type=params['n_samples'],
+                                       sample_type='positive',
+                                       simu_method='ave',  # average multiple cells to get one sct GEP
+                                       sep_by_patient=False,
+                                       n_base_for_positive_samples=n_base_for_sampling,
+                                       n_base_seed=n_base_seed,
+                                       sampling_method=sampling_method_gep, # sampling method for finding single cells
+                                       neighbor_sampling_scheme=neighbor_sampling_scheme,
+                                       max_cells_per_cell_type=max_cells_per_cell_type,
+                                       **seed_options,
+                                       )
+        logging.info(f"   > Single-Cell-Type Dataset Generation Completed for {dataset_name}")
+    else:
+        logging.info(f"   > Single-Cell-Type GEP file exists: {generated_sct_fp}")
+    current_sct_output_path = generated_sct_fp
+    imputed_sct_fp = None
+    if params.get('apply_sorted_bulk_imputation', False):
+        imputed_sct_fp = _run_sorted_bulk_imputation_for_sct_dataset(
+            dataset_name=dataset_name,
+            generated_sct_fp=generated_sct_fp,
+            params=params,
+            config=config,
+        )
+        current_sct_output_path = imputed_sct_fp
+        logging.info("   > Recorded imputed SCT dataset for %s: %s", dataset_name, imputed_sct_fp)
+    config._generated_sct_outputs[dataset_name] = {
+        "original": generated_sct_fp,
+        "sorted_bulk_imputed": imputed_sct_fp,
+    }
+    _run_sample_diversity_for_sct_dataset(
+        dataset_name=dataset_name,
+        params=params,
+        config=config,
+        sct_dataset_file_path=current_sct_output_path,
+    )
+    return str(current_sct_output_path)
+
+
+def _run_mixed_simulation(
+    dataset_name, params, config, log_file_path, simu_mode, max_batches,
+    max_samples_per_cancer_type, configured_cell_prop_prior,
+    mixed_candidate_workers, mixed_candidate_seed, dirichlet_only_keys,
+    simu_bulk_dir, n_sc_datasets, n_base, resolved_stratify,
+):
+    """Generate or reuse a Mixed dataset, then publish its outputs."""
+    logging.info(f"   > Using Bulk GEP (with Mixed Cell Type) Generation for Dataset {dataset_name}")
+    if simu_mode == "simulation_for_stat":
+        _register_statistics_inputs(dataset_name, params, config)
+    resolved_sct_dataset_file_path = _resolve_mixed_sct_dataset_path(
+        dataset_name=dataset_name,
+        params=params,
+        config=config,
+    )
+    n_base_values_for_distribution = None
+    n_base_assignment_file = None
+    if (simu_mode != "simulation_for_stat"
+            and isinstance(n_base, ResolvedNBaseValues) and len(n_base.values) >= 2):
+        referenced_dataset_name = str(
+            params["sct_reference"]["dataset_name"]
+        ).strip()
+        original_sct_file = config._generated_sct_outputs[
+            referenced_dataset_name
+        ]["original"]
+        if original_sct_file in (None, ""):
+            raise ValueError(
+                f'Mixed dataset "{dataset_name}" cannot find the original generated '
+                f'SCT file for "{referenced_dataset_name}" to resolve its n_base assignment.'
             )
+        n_base_values_for_distribution = list(n_base.values)
+        n_base_assignment_file = _build_sct_n_base_assignment_path(original_sct_file)
+    resolved_cell_type2subtypes = _resolve_dataset_override(
+        params,
+        config,
+        "cell_type2subtypes",
+        config.cell_type2subtypes,
+    )
+    resolved_total_rna_coefficient = _resolve_dataset_override(
+        params,
+        config,
+        "total_rna_coefficient",
+        config.total_rna_coefficient,
+    )
+    resolved_gep_filtering = _resolve_gep_filtering_params(
+        dataset_name=dataset_name,
+        params=params,
+        config=config,
+    )
+    if max_samples_per_cancer_type is not None and (
+        not resolved_gep_filtering.enabled
+        or resolved_gep_filtering.filtering_method != "median_gep"
+        or not resolved_gep_filtering.filtering_in_pca_space
+        or resolved_gep_filtering.n_subgroup is None
+    ):
+        raise ValueError(
+            '"max_samples_per_cancer_type" requires enabled PCA-space median_gep '
+            'filtering with n_subgroup.'
         )
-        if calculate_gene_cell_prop_correlation:
-            if sampling_method_prop != "segment":
-                raise ValueError(
-                    f'Mixed dataset "{dataset_name}" can calculate a reusable gene/cell-fraction '
-                    'correlation file only with "sampling_method_prop: segment".'
-                )
-            if resolved_gep_filtering.enabled:
-                raise ValueError(
-                    f'Mixed dataset "{dataset_name}" must set "gep_filtering: false" when '
-                    "calculating a reusable gene/cell-fraction correlation file."
-                )
-            if resolved_gene_filtering.enabled:
-                raise ValueError(
-                    f'Mixed dataset "{dataset_name}" must set "gene_filtering: false" when '
-                    "calculating a reusable gene/cell-fraction correlation file."
-                )
-        resolved_cell_prop_prior = configured_cell_prop_prior
-        dataset_pred_cell_prop_file_path = params.get("pred_cell_prop_file_path")
-        configured_pred_cell_prop_file_path = params.get(
-            "pred_cell_prop_file_path",
-            getattr(config, "pred_cell_prop_file_path", None),
+    if simu_mode == "simulation_for_stat" and (
+        not resolved_gep_filtering.enabled
+        or resolved_gep_filtering.filtering_method != "median_gep"
+        or not resolved_gep_filtering.filtering_in_pca_space
+        or resolved_gep_filtering.n_subgroup is None
+    ):
+        raise ValueError(
+            'simulation_for_stat requires enabled PCA-space median_gep filtering '
+            'with n_subgroup.'
         )
-        pred_cell_prop_file_path = None
-        segment_fraction_max_caps = None
-        segment_fraction_cap_metadata = None
-        if sampling_method_prop != 'dirichlet':
-            invalid_keys = [
-                key for key in dirichlet_only_keys
-                if params.get(key, None) not in (None, "")
-            ]
-            if (sampling_method_prop != "segment"
-                    and dataset_pred_cell_prop_file_path not in (None, "")):
-                invalid_keys.append("pred_cell_prop_file_path")
-            if invalid_keys:
+    resolved_gene_filtering = _resolve_gene_filtering_params(
+        dataset_name=dataset_name,
+        params=params,
+        config=config,
+    )
+    if resolved_gep_filtering.enabled:
+        filtering_str = f'with_filtering_{resolved_gep_filtering.gep_filtering_quantile[1]}'
+    else:
+        filtering_str = 'no_filtering'
+    if not 'sampling_method_prop' in params:
+        logging.info("   > Warning: 'sampling_method_prop' not specified in params, defaulting to 'segment'")
+        sampling_method_prop = 'segment'
+    else:
+        sampling_method_prop = params.get('sampling_method_prop')
+    calculate_gene_cell_prop_correlation = bool(
+        _resolve_dataset_override(
+            params,
+            config,
+            "calculate_gene_cell_prop_correlation",
+            getattr(config, "calculate_gene_cell_prop_correlation", False),
+        )
+    )
+    if calculate_gene_cell_prop_correlation:
+        if sampling_method_prop != "segment":
+            raise ValueError(
+                f'Mixed dataset "{dataset_name}" can calculate a reusable gene/cell-fraction '
+                'correlation file only with "sampling_method_prop: segment".'
+            )
+        if resolved_gep_filtering.enabled:
+            raise ValueError(
+                f'Mixed dataset "{dataset_name}" must set "gep_filtering: false" when '
+                "calculating a reusable gene/cell-fraction correlation file."
+            )
+        if resolved_gene_filtering.enabled:
+            raise ValueError(
+                f'Mixed dataset "{dataset_name}" must set "gene_filtering: false" when '
+                "calculating a reusable gene/cell-fraction correlation file."
+            )
+    resolved_cell_prop_prior = configured_cell_prop_prior
+    dataset_pred_cell_prop_file_path = params.get("pred_cell_prop_file_path")
+    configured_pred_cell_prop_file_path = params.get(
+        "pred_cell_prop_file_path",
+        getattr(config, "pred_cell_prop_file_path", None),
+    )
+    pred_cell_prop_file_path = None
+    segment_fraction_max_caps = None
+    segment_fraction_cap_metadata = None
+    if sampling_method_prop != 'dirichlet':
+        invalid_keys = [
+            key for key in dirichlet_only_keys
+            if params.get(key, None) not in (None, "")
+        ]
+        if (sampling_method_prop != "segment"
+                and dataset_pred_cell_prop_file_path not in (None, "")):
+            invalid_keys.append("pred_cell_prop_file_path")
+        if invalid_keys:
+            raise ValueError(
+                f'{invalid_keys} are only supported when "sampling_method_prop" is "dirichlet" '
+                f'for Mixed dataset "{dataset_name}".'
+            )
+        resolved_dirichlet_alpha = None
+        dirichlet_alpha_source = None
+        dirichlet_sampling_seed = None
+        effective_dirichlet_sampling_seed = None
+        if sampling_method_prop == "segment":
+            if (dataset_pred_cell_prop_file_path not in (None, "")
+                    and not resolved_gep_filtering.enabled):
                 raise ValueError(
-                    f'{invalid_keys} are only supported when "sampling_method_prop" is "dirichlet" '
-                    f'for Mixed dataset "{dataset_name}".'
+                    f'Mixed dataset "{dataset_name}" can use '
+                    '"pred_cell_prop_file_path" with segment sampling only when '
+                    '"gep_filtering: true".'
                 )
-            resolved_dirichlet_alpha = None
-            dirichlet_alpha_source = None
-            dirichlet_sampling_seed = None
-            effective_dirichlet_sampling_seed = None
-            if sampling_method_prop == "segment":
-                if (dataset_pred_cell_prop_file_path not in (None, "")
-                        and not resolved_gep_filtering.enabled):
-                    raise ValueError(
-                        f'Mixed dataset "{dataset_name}" can use '
-                        '"pred_cell_prop_file_path" with segment sampling only when '
-                        '"gep_filtering: true".'
-                    )
-                if resolved_gep_filtering.enabled and resolved_cell_prop_prior is None:
-                    pred_cell_prop_file_path = configured_pred_cell_prop_file_path
-                elif resolved_gep_filtering.enabled and configured_pred_cell_prop_file_path not in (None, ""):
-                    logging.info(
-                        'Mixed dataset %s uses explicit cell_prop_prior; prediction-file caps are ignored.',
-                        dataset_name,
-                    )
-                if resolved_gep_filtering.enabled and resolved_cell_prop_prior is not None:
-                    logging.info(
-                        'Segment cell proportion prior for %s: %s',
-                        dataset_name,
-                        {name: (f"{lower:.3g}", f"{upper:.3g}")
-                         for name, (lower, upper) in resolved_cell_prop_prior.items()},
-                    )
-            if pred_cell_prop_file_path not in (None, ""):
-                output_type_mapping = restrict_cell_type2subtype_to_output_types(
-                    resolved_cell_type2subtypes,
-                    config.output_types,
-                )
-                segment_cell_types = flatten_cell_type2subtype(output_type_mapping)
-                segment_fraction_max_caps, segment_fraction_cap_metadata = (
-                    estimate_cell_prop_maxima_from_pred_cell_props(
-                        pred_cell_prop_file_path,
-                        segment_cell_types,
-                    )
-                )
-                segment_fraction_cap_metadata["segment_fraction_cap_hash"] = identity_hash(
-                    segment_fraction_max_caps
-                )
-                resolved_cell_prop_prior = merge_cell_prop_prior_with_maxima(
-                    segment_cell_types,
-                    resolved_cell_prop_prior,
-                    segment_fraction_max_caps,
-                )
+            if resolved_gep_filtering.enabled and resolved_cell_prop_prior is None:
+                pred_cell_prop_file_path = configured_pred_cell_prop_file_path
+            elif resolved_gep_filtering.enabled and configured_pred_cell_prop_file_path not in (None, ""):
                 logging.info(
-                    'Segment fraction caps from %s: %s',
-                    pred_cell_prop_file_path,
-                    format_segment_fraction_caps(segment_fraction_max_caps),
+                    'Mixed dataset %s uses explicit cell_prop_prior; prediction-file caps are ignored.',
+                    dataset_name,
                 )
-        else:
-            pred_cell_prop_file_path = configured_pred_cell_prop_file_path
-            output_cell_type2subtypes = restrict_cell_type2subtype_to_output_types(
+            if resolved_gep_filtering.enabled and resolved_cell_prop_prior is not None:
+                logging.info(
+                    'Segment cell proportion prior for %s: %s',
+                    dataset_name,
+                    {name: (f"{lower:.3g}", f"{upper:.3g}")
+                     for name, (lower, upper) in resolved_cell_prop_prior.items()},
+                )
+        if pred_cell_prop_file_path not in (None, ""):
+            output_type_mapping = restrict_cell_type2subtype_to_output_types(
                 resolved_cell_type2subtypes,
                 config.output_types,
             )
-            dirichlet_cell_types = flatten_cell_type2subtype(output_cell_type2subtypes)
-            configured_dirichlet_alpha = params.get("dirichlet_alpha")
-            if configured_dirichlet_alpha is None:
-                resolved_dirichlet_alpha = get_default_dirichlet_alpha(output_cell_type2subtypes)
-            else:
-                resolved_dirichlet_alpha = normalize_dirichlet_alpha(
-                    configured_dirichlet_alpha,
-                    dirichlet_cell_types,
+            segment_cell_types = flatten_cell_type2subtype(output_type_mapping)
+            segment_fraction_max_caps, segment_fraction_cap_metadata = (
+                estimate_cell_prop_maxima_from_pred_cell_props(
+                    pred_cell_prop_file_path,
+                    segment_cell_types,
                 )
-            if pred_cell_prop_file_path not in (None, ""):
-                dirichlet_alpha_source = "pred_cell_prop_file"
-            elif configured_dirichlet_alpha is not None:
-                dirichlet_alpha_source = "configured"
-            else:
-                dirichlet_alpha_source = "default_symmetric"
-            dirichlet_sampling_seed = _resolve_dataset_override(
-                params,
-                config,
-                "dirichlet_sampling_seed",
-                config.dirichlet_sampling_seed,
             )
-            effective_dirichlet_sampling_seed = (
-                dirichlet_sampling_seed
-                if dirichlet_sampling_seed is not None
-                else (mixed_candidate_seed if mixed_candidate_workers else None)
+            segment_fraction_cap_metadata["segment_fraction_cap_hash"] = identity_hash(
+                segment_fraction_max_caps
             )
-        if 'sampling_method_gep' in params:
+            resolved_cell_prop_prior = merge_cell_prop_prior_with_maxima(
+                segment_cell_types,
+                resolved_cell_prop_prior,
+                segment_fraction_max_caps,
+            )
             logging.info(
-                '   > Mixed dataset %s ignores params["sampling_method_gep"]=%r and uses "random" '
-                'because Mixed generation samples one SCT profile per cell type from the referenced SCT dataset.',
-                dataset_name,
-                params.get('sampling_method_gep'),
+                'Segment fraction caps from %s: %s',
+                pred_cell_prop_file_path,
+                format_segment_fraction_caps(segment_fraction_max_caps),
             )
-        sampling_method_gep = 'random'
-
-        if not resolved_gep_filtering.enabled:
-            output_tag = "no_filtering"
-        elif resolved_gep_filtering.filtering_method == "mgep":
-            output_tag = f"{filtering_str}_mgep"
+    else:
+        pred_cell_prop_file_path = configured_pred_cell_prop_file_path
+        output_cell_type2subtypes = restrict_cell_type2subtype_to_output_types(
+            resolved_cell_type2subtypes,
+            config.output_types,
+        )
+        dirichlet_cell_types = flatten_cell_type2subtype(output_cell_type2subtypes)
+        configured_dirichlet_alpha = params.get("dirichlet_alpha")
+        if configured_dirichlet_alpha is None:
+            resolved_dirichlet_alpha = get_default_dirichlet_alpha(output_cell_type2subtypes)
         else:
-            output_tag = f"{filtering_str}_median_gep"
-        simu_bulk_dir = simu_bulk_dir / (
-            f'{sampling_method_prop}_{n_sc_datasets}ds_{_n_base_output_tag(n_base)}_{output_tag}'
-        )
-        bulk_generator = BulkGEPGenerator(
-            simu_bulk_dir=simu_bulk_dir,
-            merged_sc_dataset_file_path=config.merged_sc_dataset_file_path,
-            cell_type2subtype=resolved_cell_type2subtypes,
-            sc_dataset_ids=config.sc_dataset_ids,
-            stratify_by_dataset=resolved_stratify,
-            stratify_seed=config.sorted_bulk_imputation_seed,
-            bulk_dataset_name=dataset_name,
-            sct_dataset_file_path=resolved_sct_dataset_file_path,
-            check_basic_info=False,
-            tcga2cancer_type_file_path=config.tcga2cancer_type_file_path,
-            total_rna_coefficient=resolved_total_rna_coefficient,
-            cell_type_col_name='cell_type',
-            subtype_col_name='cell_type',
-            output_types=config.output_types,
-            sampling_method_gep=sampling_method_gep,
-            mixed_sct_loading_mode=config.mixed_sct_loading_mode,
-            mixed_sct_auto_eager_max_gb=config.mixed_sct_auto_eager_max_gb,
-        )
-        if mixed_candidate_workers:
-            probe = ReadH5AD(resolved_sct_dataset_file_path, backed="r")
-            try:
-                if bulk_generator._resolve_sct_loading_mode(probe) != "eager":
-                    raise ValueError(
-                        "Parallel candidates require an eager SCT reference; set "
-                        '"mixed_sct_loading_mode: eager" or increase the auto threshold.'
-                    )
-            finally:
-                bulk_generator._close_backed_reader(probe)
-
-        generated_bulk_gep_fp = bulk_generator.generated_bulk_gep_fp
-        stat_summary_path = (
-            _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp, dataset_name)
-            / "simulation_for_stat" / "mixed_dataset_summary.json"
-        )
-        if simu_mode == "simulation_for_stat" and stat_summary_path.exists():
-            raise FileExistsError(
-                f"Statistics summary already exists: {stat_summary_path}. "
-                "Use a new dataset name or output location."
+            resolved_dirichlet_alpha = normalize_dirichlet_alpha(
+                configured_dirichlet_alpha,
+                dirichlet_cell_types,
             )
-        filtering_space = None
-        if resolved_gene_filtering.enabled or resolved_gep_filtering.enabled:
-            filtering_space = _prepare_fixed_gene_filter(
-                dataset_name, resolved_sct_dataset_file_path, config.output_types,
-                resolved_gep_filtering, resolved_gene_filtering, config,
-                (stat_summary_path.parent if simu_mode == "simulation_for_stat"
-                 else _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp, dataset_name)),
-            )
-            if (
-                resolved_gene_filtering.enabled
-                and resolved_gene_filtering.save_filtered_h5ad
-                and resolved_gene_filtering.filtering_type == "high_corr_gene"
-            ):
-                filtering_space.additional_artifacts = [
-                    _build_filtered_h5ad_path(
-                        generated_bulk_gep_fp, "high_corr_gene",
-                        resolved_gene_filtering.filtered_dataset_postfix,
-                    )
-                ]
+        if pred_cell_prop_file_path not in (None, ""):
+            dirichlet_alpha_source = "pred_cell_prop_file"
+        elif configured_dirichlet_alpha is not None:
+            dirichlet_alpha_source = "configured"
+        else:
+            dirichlet_alpha_source = "default_symmetric"
+        dirichlet_sampling_seed = _resolve_dataset_override(
+            params,
+            config,
+            "dirichlet_sampling_seed",
+            config.dirichlet_sampling_seed,
+        )
+        effective_dirichlet_sampling_seed = (
+            dirichlet_sampling_seed
+            if dirichlet_sampling_seed is not None
+            else (mixed_candidate_seed if mixed_candidate_workers else None)
+        )
+    if 'sampling_method_gep' in params:
+        logging.info(
+            '   > Mixed dataset %s ignores params["sampling_method_gep"]=%r and uses "random" '
+            'because Mixed generation samples one SCT profile per cell type from the referenced SCT dataset.',
+            dataset_name,
+            params.get('sampling_method_gep'),
+        )
+    sampling_method_gep = 'random'
 
-        # 2. Generate GEP (if it doesn't exist)
-        generated_bulk_gep_was_cached = os.path.exists(generated_bulk_gep_fp)
+    if not resolved_gep_filtering.enabled:
+        output_tag = "no_filtering"
+    elif resolved_gep_filtering.filtering_method == "mgep":
+        output_tag = f"{filtering_str}_mgep"
+    else:
+        output_tag = f"{filtering_str}_median_gep"
+    simu_bulk_dir = simu_bulk_dir / (
+        f'{sampling_method_prop}_{n_sc_datasets}ds_{_n_base_output_tag(n_base)}_{output_tag}'
+    )
+    bulk_generator = BulkGEPGenerator(
+        simu_bulk_dir=simu_bulk_dir,
+        merged_sc_dataset_file_path=config.merged_sc_dataset_file_path,
+        cell_type2subtype=resolved_cell_type2subtypes,
+        sc_dataset_ids=config.sc_dataset_ids,
+        stratify_by_dataset=resolved_stratify,
+        stratify_seed=config.sorted_bulk_imputation_seed,
+        bulk_dataset_name=dataset_name,
+        sct_dataset_file_path=resolved_sct_dataset_file_path,
+        check_basic_info=False,
+        tcga2cancer_type_file_path=config.tcga2cancer_type_file_path,
+        total_rna_coefficient=resolved_total_rna_coefficient,
+        cell_type_col_name='cell_type',
+        subtype_col_name='cell_type',
+        output_types=config.output_types,
+        sampling_method_gep=sampling_method_gep,
+        mixed_sct_loading_mode=config.mixed_sct_loading_mode,
+        mixed_sct_auto_eager_max_gb=config.mixed_sct_auto_eager_max_gb,
+    )
+    if mixed_candidate_workers:
+        probe = ReadH5AD(resolved_sct_dataset_file_path, backed="r")
+        try:
+            if bulk_generator._resolve_sct_loading_mode(probe) != "eager":
+                raise ValueError(
+                    "Parallel candidates require an eager SCT reference; set "
+                    '"mixed_sct_loading_mode: eager" or increase the auto threshold.'
+                )
+        finally:
+            bulk_generator._close_backed_reader(probe)
+
+    generated_bulk_gep_fp = bulk_generator.generated_bulk_gep_fp
+    stat_summary_path = (
+        _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp, dataset_name)
+        / "simulation_for_stat" / "mixed_dataset_summary.json"
+    )
+    if simu_mode == "simulation_for_stat" and stat_summary_path.exists():
+        raise FileExistsError(
+            f"Statistics summary already exists: {stat_summary_path}. "
+            "Use a new dataset name or output location."
+        )
+    filtering_space = None
+    if resolved_gene_filtering.enabled or resolved_gep_filtering.enabled:
+        filtering_space = _prepare_fixed_gene_filter(
+            dataset_name, resolved_sct_dataset_file_path, config.output_types,
+            resolved_gep_filtering, resolved_gene_filtering, config,
+            (stat_summary_path.parent if simu_mode == "simulation_for_stat"
+             else _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp, dataset_name)),
+        )
         if (
-            simu_mode != "simulation_for_stat"
-            and filtering_space is not None
-            and not generated_bulk_gep_was_cached
-            and _post_gep_rebuild_marker_path(
-                _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp, dataset_name)
-            ).exists()
+            resolved_gene_filtering.enabled
+            and resolved_gene_filtering.save_filtered_h5ad
+            and resolved_gene_filtering.filtering_type == "high_corr_gene"
         ):
-            raise ValueError(
-                "The accepted Mixed H5AD is missing during an unfinished post-GEP "
-                "rebuild; restore it before resuming."
-            )
-        if not generated_bulk_gep_was_cached or filtering_space is not None:
-            gep_gen_config = GEPGenerationConfig(
-                n_samples=params['n_samples'],
-                simu_method='mul',  # matrix multiplication by cell proportions and sampled GEPs to get bulk GEPs
-                sampling_method_prop=sampling_method_prop,
-                reference_file=resolved_gep_filtering.reference_file,
-                ref_exp_type=resolved_gep_filtering.ref_exp_type,
-                filtering=resolved_gep_filtering.enabled,
-                filtering_ref_types=resolved_gep_filtering.filtering_ref_types,
-                gep_filtering_quantile=resolved_gep_filtering.gep_filtering_quantile,
-                n_threads=5,
-                log_file_path=log_file_path,
-                n_top=resolved_gep_filtering.n_top,
-                show_filtering_info=resolved_gep_filtering.show_filtering_info,
-                filtering_method=resolved_gep_filtering.filtering_method,
-                cell_prop_prior=resolved_cell_prop_prior,
-                dirichlet_alpha=resolved_dirichlet_alpha,
-                pred_cell_prop_file_path=pred_cell_prop_file_path,
-                dirichlet_sampling_seed=dirichlet_sampling_seed,
-                segment_fraction_max_caps=segment_fraction_max_caps,
-                segment_fraction_cap_metadata=segment_fraction_cap_metadata,
-                high_corr_gene_list=resolved_gep_filtering.high_corr_gene_list,
-                filtering_by_gene_range=resolved_gep_filtering.filtering_by_gene_range,
-                min_percentage_within_gene_range=resolved_gep_filtering.min_percentage_within_gene_range,
-                gene_quantile_range=resolved_gep_filtering.gene_quantile_range,
-                filtering_in_pca_space=resolved_gep_filtering.filtering_in_pca_space,
-                norm_ord=resolved_gep_filtering.norm_ord,
-                pca_n_components=resolved_gep_filtering.pca_n_components,
-                n_subgroup=resolved_gep_filtering.n_subgroup,
-                max_samples_per_cancer_type=max_samples_per_cancer_type,
-                filtering_space=filtering_space,
-                allow_cached_post_gep_refilter=(
-                    simu_mode != "simulation_for_stat"
-                    and generated_bulk_gep_was_cached
-                    and resolved_gene_filtering.enabled
-                    and resolved_gene_filtering.filtering_type
-                    == "high_corr_gene_and_quantile_range"
-                ),
-                mixed_candidate_workers=mixed_candidate_workers,
-                mixed_candidate_seed=mixed_candidate_seed,
-                mixed_serial_seed=validate_seed(
-                    _resolve_dataset_override(
-                        params, config, "mixed_serial_seed",
-                        getattr(config, "mixed_serial_seed", None),
-                    ),
-                    "mixed_serial_seed",
-                ),
-            )
-            if simu_mode == "simulation_for_stat":
-                bulk_generator.generate_statistics(gep_gen_config, max_batches=max_batches)
-                return str(_write_statistics_summary(
-                    stat_summary_path, dataset_name, gep_gen_config, bulk_generator,
-                    max_batches, resolved_gene_filtering,
-                ))
-            bulk_generator.generate_gep(config=gep_gen_config)
-        else:
-            logging.info(f"   > GEP file exists: {generated_bulk_gep_fp}")
+            filtering_space.additional_artifacts = [
+                _build_filtered_h5ad_path(
+                    generated_bulk_gep_fp, "high_corr_gene",
+                    resolved_gene_filtering.filtered_dataset_postfix,
+                )
+            ]
 
-        mixed_result_dir = _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp, dataset_name)
-        marker_refilter_result = _run_cached_post_gep_refilter(
-            dataset_name=dataset_name,
-            generated_file=generated_bulk_gep_fp,
-            fraction_file=bulk_generator.generated_cell_fraction_fp,
-            n_samples=params["n_samples"],
-            config=config,
-            gene_params=resolved_gene_filtering,
-            filtering_space=filtering_space,
-            bulk_generator=bulk_generator,
+    # 2. Generate GEP (if it doesn't exist)
+    generated_bulk_gep_was_cached = os.path.exists(generated_bulk_gep_fp)
+    if (
+        simu_mode != "simulation_for_stat"
+        and filtering_space is not None
+        and not generated_bulk_gep_was_cached
+        and _post_gep_rebuild_marker_path(
+            _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp, dataset_name)
+        ).exists()
+    ):
+        raise ValueError(
+            "The accepted Mixed H5AD is missing during an unfinished post-GEP "
+            "rebuild; restore it before resuming."
         )
-        if marker_refilter_result is not None:
-            return marker_refilter_result
-        if generated_bulk_gep_was_cached and filtering_space is not None:
-            cached_summary = _load_completed_mixed_summary(
-                dataset_name=dataset_name,
-                generated_bulk_gep_fp=generated_bulk_gep_fp,
-                generated_cell_fraction_fp=bulk_generator.generated_cell_fraction_fp,
-                filtering_space=filtering_space,
-                n_samples=params["n_samples"],
-                gene_filtering=resolved_gene_filtering,
-                n_base_values=n_base_values_for_distribution,
-            )
-            if cached_summary is not None:
-                _register_cached_mixed_outputs(
-                    config,
-                    dataset_name,
-                    generated_bulk_gep_fp,
-                    bulk_generator.generated_cell_fraction_fp,
-                    mixed_result_dir,
-                    cached_summary,
-                )
-                logging.info(
-                    "   > Completed Mixed dataset cache is valid for %s; "
-                    "skipping post-processing.",
-                    dataset_name,
-                )
-                return str(generated_bulk_gep_fp)
-
-        rebuild_marker = None
-        if generated_bulk_gep_was_cached and filtering_space is not None:
-            rebuild_marker = _prepare_post_gep_quantile_rebuild(
-                dataset_name, generated_bulk_gep_fp, resolved_gene_filtering,
-                filtering_space,
-            )
-
-        distance_plot_paths = {}
-        if resolved_gep_filtering.enabled and filtering_space is not None:
-            distance_plot_paths = _save_gep_distance_distribution(
-                generated_bulk_gep_fp, filtering_space
-            )
-        full_gene_corr_file = mixed_result_dir / "full_gene_corr_with_cell_fraction.csv"
-        if calculate_gene_cell_prop_correlation:
-            _calculate_full_gene_cell_prop_correlation(
-                generated_bulk_gep_fp=generated_bulk_gep_fp,
-                result_file_path=full_gene_corr_file,
-            )
-        elif not full_gene_corr_file.exists():
-            full_gene_corr_file = None
-        if not hasattr(config, "_generated_mixed_outputs"):
-            config._generated_mixed_outputs = {}
-        config._generated_mixed_outputs[dataset_name] = {
-            "generated_bulk_gep_file": Path(generated_bulk_gep_fp),
-            "generated_cell_fraction_file": Path(bulk_generator.generated_cell_fraction_fp),
-            "result_dir": mixed_result_dir,
-            "full_gene_corr_with_cell_fraction_file": full_gene_corr_file,
-        }
-
-        _save_cancer_cell_fraction_distribution(
-            dataset_name=dataset_name,
-            cell_fraction_file_path=bulk_generator.generated_cell_fraction_fp,
-            output_dir=Path(simu_bulk_dir) / dataset_name,
-            plot_all_cell_types=(
-                sampling_method_prop == "dirichlet" or resolved_gep_filtering.enabled
+    if not generated_bulk_gep_was_cached or filtering_space is not None:
+        gep_gen_config = GEPGenerationConfig(
+            n_samples=params['n_samples'],
+            simu_method='mul',  # matrix multiplication by cell proportions and sampled GEPs to get bulk GEPs
+            sampling_method_prop=sampling_method_prop,
+            reference_file=resolved_gep_filtering.reference_file,
+            ref_exp_type=resolved_gep_filtering.ref_exp_type,
+            filtering=resolved_gep_filtering.enabled,
+            filtering_ref_types=resolved_gep_filtering.filtering_ref_types,
+            gep_filtering_quantile=resolved_gep_filtering.gep_filtering_quantile,
+            n_threads=5,
+            log_file_path=log_file_path,
+            n_top=resolved_gep_filtering.n_top,
+            show_filtering_info=resolved_gep_filtering.show_filtering_info,
+            filtering_method=resolved_gep_filtering.filtering_method,
+            cell_prop_prior=resolved_cell_prop_prior,
+            dirichlet_alpha=resolved_dirichlet_alpha,
+            pred_cell_prop_file_path=pred_cell_prop_file_path,
+            dirichlet_sampling_seed=dirichlet_sampling_seed,
+            segment_fraction_max_caps=segment_fraction_max_caps,
+            segment_fraction_cap_metadata=segment_fraction_cap_metadata,
+            high_corr_gene_list=resolved_gep_filtering.high_corr_gene_list,
+            filtering_by_gene_range=resolved_gep_filtering.filtering_by_gene_range,
+            min_percentage_within_gene_range=resolved_gep_filtering.min_percentage_within_gene_range,
+            gene_quantile_range=resolved_gep_filtering.gene_quantile_range,
+            filtering_in_pca_space=resolved_gep_filtering.filtering_in_pca_space,
+            norm_ord=resolved_gep_filtering.norm_ord,
+            pca_n_components=resolved_gep_filtering.pca_n_components,
+            n_subgroup=resolved_gep_filtering.n_subgroup,
+            max_samples_per_cancer_type=max_samples_per_cancer_type,
+            filtering_space=filtering_space,
+            allow_cached_post_gep_refilter=(
+                simu_mode != "simulation_for_stat"
+                and generated_bulk_gep_was_cached
+                and resolved_gene_filtering.enabled
+                and resolved_gene_filtering.filtering_type
+                == "high_corr_gene_and_quantile_range"
+            ),
+            mixed_candidate_workers=mixed_candidate_workers,
+            mixed_candidate_seed=mixed_candidate_seed,
+            mixed_serial_seed=validate_seed(
+                _resolve_dataset_override(
+                    params, config, "mixed_serial_seed",
+                    getattr(config, "mixed_serial_seed", None),
+                ),
+                "mixed_serial_seed",
             ),
         )
-        estimated_alpha_path = None
-        if sampling_method_prop == "dirichlet" and pred_cell_prop_file_path not in (None, ""):
-            estimated_alpha_path = _save_estimated_dirichlet_alpha_from_pred_cell_props(
-                pred_cell_prop_file_path=pred_cell_prop_file_path,
-                cell_types=list(config.output_types),
-                output_dir=Path(simu_bulk_dir) / dataset_name,
-                cancer_types=(
-                    resolved_gep_filtering.filtering_ref_types
-                    if resolved_gep_filtering.enabled
-                    else None
-                ),
-            )
+        if simu_mode == "simulation_for_stat":
+            bulk_generator.generate_statistics(gep_gen_config, max_batches=max_batches)
+            return str(_write_statistics_summary(
+                stat_summary_path, dataset_name, gep_gen_config, bulk_generator,
+                max_batches, resolved_gene_filtering,
+            ))
+        bulk_generator.generate_gep(config=gep_gen_config)
+    else:
+        logging.info(f"   > GEP file exists: {generated_bulk_gep_fp}")
 
-        summary_dirichlet_alpha = None
-        if sampling_method_prop == "dirichlet":
-            if pred_cell_prop_file_path not in (None, ""):
-                summary_dirichlet_alpha = getattr(bulk_generator, "resolved_dirichlet_alpha", None)
-                if (
-                    summary_dirichlet_alpha is None
-                    and isinstance(estimated_alpha_path, (str, Path))
-                    and Path(estimated_alpha_path).is_file()
-                ):
-                    alpha_df = pd.read_csv(estimated_alpha_path)
-                    summary_dirichlet_alpha = {
-                        str(row["cell_type"]): float(row["alpha"])
-                        for _, row in alpha_df.iterrows()
-                    }
-            else:
-                summary_dirichlet_alpha = resolved_dirichlet_alpha
-            logging.info(
-                "   > Dirichlet sampling settings for %s: source=%s, seed=%s, alpha=%s",
-                dataset_name,
-                dirichlet_alpha_source,
-                effective_dirichlet_sampling_seed,
-                {name: f"{value:.6g}" for name, value in summary_dirichlet_alpha.items()}
-                if isinstance(summary_dirichlet_alpha, dict)
-                else summary_dirichlet_alpha,
-            )
-
-        comparison_threads = (
-            threadpool_limits(
-                limits=getattr(resolved_gene_filtering, "comparison_pca_threads", 4)
-            )
-            if resolved_gene_filtering.plot_pca else nullcontext()
-        )
-        with comparison_threads:
-            postprocess_outputs = _run_gene_filtering_postprocess(
-                dataset_name=dataset_name,
-                generated_bulk_gep_fp=generated_bulk_gep_fp,
-                params=params,
-                config=config,
-                resolved_params=resolved_gene_filtering,
-                filtering_space=filtering_space,
-            )
-        postprocess_outputs.update(distance_plot_paths)
-        if full_gene_corr_file is not None:
-            postprocess_outputs["full_gene_corr_with_cell_fraction_file"] = str(full_gene_corr_file)
-        _build_mixed_dataset_summary(
+    mixed_result_dir = _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp, dataset_name)
+    marker_refilter_result = _run_cached_post_gep_refilter(
+        dataset_name=dataset_name,
+        generated_file=generated_bulk_gep_fp,
+        fraction_file=bulk_generator.generated_cell_fraction_fp,
+        n_samples=params["n_samples"],
+        config=config,
+        gene_params=resolved_gene_filtering,
+        filtering_space=filtering_space,
+        bulk_generator=bulk_generator,
+    )
+    if marker_refilter_result is not None:
+        return marker_refilter_result
+    if generated_bulk_gep_was_cached and filtering_space is not None:
+        cached_summary = _load_completed_mixed_summary(
             dataset_name=dataset_name,
             generated_bulk_gep_fp=generated_bulk_gep_fp,
             generated_cell_fraction_fp=bulk_generator.generated_cell_fraction_fp,
-            gep_filtering=resolved_gep_filtering,
-            gene_filtering=resolved_gene_filtering,
-            postprocess_outputs=postprocess_outputs,
-            sampling_method_prop=sampling_method_prop,
-            dirichlet_alpha_source=dirichlet_alpha_source,
-            dirichlet_alpha=summary_dirichlet_alpha,
-            dirichlet_sampling_seed=effective_dirichlet_sampling_seed,
-            gep_filtering_input_n_samples=bulk_generator.gep_filtering_input_n_samples,
-            gep_filtering_kept_n_samples=bulk_generator.gep_filtering_kept_n_samples,
-            gep_filtering_kept_n_samples_by_cancer_type=(
-                getattr(
-                    bulk_generator,
-                    "gep_filtering_kept_n_samples_by_cancer_type",
-                    None,
-                )
-            ),
-            gep_filtering_input_n_samples_by_cancer_type=getattr(
-                bulk_generator,
-                "gep_filtering_input_n_samples_by_cancer_type",
-                None,
-            ),
-            gep_filtering_acceptance_rate_by_cancer_type=getattr(
-                bulk_generator,
-                "gep_filtering_acceptance_rate_by_cancer_type",
-                None,
-            ),
-            gep_filtering_removed_n_samples=bulk_generator.gep_filtering_removed_n_samples,
-            retention_summary=(
-                {
-                    "max_samples_per_cancer_type": int(max_samples_per_cancer_type),
-                    "gep_retained_n_samples_by_cancer_type":
-                        bulk_generator.gep_retained_n_samples_by_cancer_type,
-                    "gep_discarded_by_cancer_type_limit":
-                        bulk_generator.gep_discarded_by_cancer_type_limit,
-                    "gep_discarded_by_total_target":
-                        bulk_generator.gep_discarded_by_total_target,
-                }
-                if max_samples_per_cancer_type is not None else None
-            ),
-            gep_filtering_pca_target=bulk_generator.gep_filtering_pca_target,
-            gep_filtering_n_pcs=bulk_generator.gep_filtering_n_pcs,
-            gep_filtering_n_pcs_min=getattr(bulk_generator, "gep_filtering_n_pcs_min", None),
-            gep_filtering_n_pcs_max=getattr(bulk_generator, "gep_filtering_n_pcs_max", None),
-            gep_filtering_subgroup_pca_batches=(
-                getattr(bulk_generator, "gep_filtering_subgroup_pca_batches", 0)
-            ),
-            preserve_existing_gep_pca_metadata=generated_bulk_gep_was_cached,
             filtering_space=filtering_space,
+            n_samples=params["n_samples"],
+            gene_filtering=resolved_gene_filtering,
             n_base_values=n_base_values_for_distribution,
-            n_base_assignment_file=n_base_assignment_file,
-            sampled_sct_cell_id_file=getattr(
-                bulk_generator, "sampled_sc_cell_id_file_path", None
-            ),
-            serial_sampling_seed_metadata=getattr(
-                bulk_generator, "serial_sampling_seed_metadata", None
+        )
+        if cached_summary is not None:
+            _register_cached_mixed_outputs(
+                config,
+                dataset_name,
+                generated_bulk_gep_fp,
+                bulk_generator.generated_cell_fraction_fp,
+                mixed_result_dir,
+                cached_summary,
+            )
+            logging.info(
+                "   > Completed Mixed dataset cache is valid for %s; "
+                "skipping post-processing.",
+                dataset_name,
+            )
+            return str(generated_bulk_gep_fp)
+
+    rebuild_marker = None
+    if generated_bulk_gep_was_cached and filtering_space is not None:
+        rebuild_marker = _prepare_post_gep_quantile_rebuild(
+            dataset_name, generated_bulk_gep_fp, resolved_gene_filtering,
+            filtering_space,
+        )
+
+    distance_plot_paths = {}
+    if resolved_gep_filtering.enabled and filtering_space is not None:
+        distance_plot_paths = _save_gep_distance_distribution(
+            generated_bulk_gep_fp, filtering_space
+        )
+    full_gene_corr_file = mixed_result_dir / "full_gene_corr_with_cell_fraction.csv"
+    if calculate_gene_cell_prop_correlation:
+        _calculate_full_gene_cell_prop_correlation(
+            generated_bulk_gep_fp=generated_bulk_gep_fp,
+            result_file_path=full_gene_corr_file,
+        )
+    elif not full_gene_corr_file.exists():
+        full_gene_corr_file = None
+    if not hasattr(config, "_generated_mixed_outputs"):
+        config._generated_mixed_outputs = {}
+    config._generated_mixed_outputs[dataset_name] = {
+        "generated_bulk_gep_file": Path(generated_bulk_gep_fp),
+        "generated_cell_fraction_file": Path(bulk_generator.generated_cell_fraction_fp),
+        "result_dir": mixed_result_dir,
+        "full_gene_corr_with_cell_fraction_file": full_gene_corr_file,
+    }
+
+    _save_cancer_cell_fraction_distribution(
+        dataset_name=dataset_name,
+        cell_fraction_file_path=bulk_generator.generated_cell_fraction_fp,
+        output_dir=Path(simu_bulk_dir) / dataset_name,
+        plot_all_cell_types=(
+            sampling_method_prop == "dirichlet" or resolved_gep_filtering.enabled
+        ),
+    )
+    estimated_alpha_path = None
+    if sampling_method_prop == "dirichlet" and pred_cell_prop_file_path not in (None, ""):
+        estimated_alpha_path = _save_estimated_dirichlet_alpha_from_pred_cell_props(
+            pred_cell_prop_file_path=pred_cell_prop_file_path,
+            cell_types=list(config.output_types),
+            output_dir=Path(simu_bulk_dir) / dataset_name,
+            cancer_types=(
+                resolved_gep_filtering.filtering_ref_types
+                if resolved_gep_filtering.enabled
+                else None
             ),
         )
-        if rebuild_marker is not None:
-            rebuild_marker.unlink()
 
-        return str(generated_bulk_gep_fp)
+    summary_dirichlet_alpha = None
+    if sampling_method_prop == "dirichlet":
+        if pred_cell_prop_file_path not in (None, ""):
+            summary_dirichlet_alpha = getattr(bulk_generator, "resolved_dirichlet_alpha", None)
+            if (
+                summary_dirichlet_alpha is None
+                and isinstance(estimated_alpha_path, (str, Path))
+                and Path(estimated_alpha_path).is_file()
+            ):
+                alpha_df = pd.read_csv(estimated_alpha_path)
+                summary_dirichlet_alpha = {
+                    str(row["cell_type"]): float(row["alpha"])
+                    for _, row in alpha_df.iterrows()
+                }
+        else:
+            summary_dirichlet_alpha = resolved_dirichlet_alpha
+        logging.info(
+            "   > Dirichlet sampling settings for %s: source=%s, seed=%s, alpha=%s",
+            dataset_name,
+            dirichlet_alpha_source,
+            effective_dirichlet_sampling_seed,
+            {name: f"{value:.6g}" for name, value in summary_dirichlet_alpha.items()}
+            if isinstance(summary_dirichlet_alpha, dict)
+            else summary_dirichlet_alpha,
+        )
+
+    comparison_threads = (
+        threadpool_limits(
+            limits=getattr(resolved_gene_filtering, "comparison_pca_threads", 4)
+        )
+        if resolved_gene_filtering.plot_pca else nullcontext()
+    )
+    with comparison_threads:
+        postprocess_outputs = _run_gene_filtering_postprocess(
+            dataset_name=dataset_name,
+            generated_bulk_gep_fp=generated_bulk_gep_fp,
+            params=params,
+            config=config,
+            resolved_params=resolved_gene_filtering,
+            filtering_space=filtering_space,
+        )
+    postprocess_outputs.update(distance_plot_paths)
+    if full_gene_corr_file is not None:
+        postprocess_outputs["full_gene_corr_with_cell_fraction_file"] = str(full_gene_corr_file)
+    _build_mixed_dataset_summary(
+        dataset_name=dataset_name,
+        generated_bulk_gep_fp=generated_bulk_gep_fp,
+        generated_cell_fraction_fp=bulk_generator.generated_cell_fraction_fp,
+        gep_filtering=resolved_gep_filtering,
+        gene_filtering=resolved_gene_filtering,
+        postprocess_outputs=postprocess_outputs,
+        sampling_method_prop=sampling_method_prop,
+        dirichlet_alpha_source=dirichlet_alpha_source,
+        dirichlet_alpha=summary_dirichlet_alpha,
+        dirichlet_sampling_seed=effective_dirichlet_sampling_seed,
+        gep_filtering_input_n_samples=bulk_generator.gep_filtering_input_n_samples,
+        gep_filtering_kept_n_samples=bulk_generator.gep_filtering_kept_n_samples,
+        gep_filtering_kept_n_samples_by_cancer_type=(
+            getattr(
+                bulk_generator,
+                "gep_filtering_kept_n_samples_by_cancer_type",
+                None,
+            )
+        ),
+        gep_filtering_input_n_samples_by_cancer_type=getattr(
+            bulk_generator,
+            "gep_filtering_input_n_samples_by_cancer_type",
+            None,
+        ),
+        gep_filtering_acceptance_rate_by_cancer_type=getattr(
+            bulk_generator,
+            "gep_filtering_acceptance_rate_by_cancer_type",
+            None,
+        ),
+        gep_filtering_removed_n_samples=bulk_generator.gep_filtering_removed_n_samples,
+        retention_summary=(
+            {
+                "max_samples_per_cancer_type": int(max_samples_per_cancer_type),
+                "gep_retained_n_samples_by_cancer_type":
+                    bulk_generator.gep_retained_n_samples_by_cancer_type,
+                "gep_discarded_by_cancer_type_limit":
+                    bulk_generator.gep_discarded_by_cancer_type_limit,
+                "gep_discarded_by_total_target":
+                    bulk_generator.gep_discarded_by_total_target,
+            }
+            if max_samples_per_cancer_type is not None else None
+        ),
+        gep_filtering_pca_target=bulk_generator.gep_filtering_pca_target,
+        gep_filtering_n_pcs=bulk_generator.gep_filtering_n_pcs,
+        gep_filtering_n_pcs_min=getattr(bulk_generator, "gep_filtering_n_pcs_min", None),
+        gep_filtering_n_pcs_max=getattr(bulk_generator, "gep_filtering_n_pcs_max", None),
+        gep_filtering_subgroup_pca_batches=(
+            getattr(bulk_generator, "gep_filtering_subgroup_pca_batches", 0)
+        ),
+        preserve_existing_gep_pca_metadata=generated_bulk_gep_was_cached,
+        filtering_space=filtering_space,
+        n_base_values=n_base_values_for_distribution,
+        n_base_assignment_file=n_base_assignment_file,
+        sampled_sct_cell_id_file=getattr(
+            bulk_generator, "sampled_sc_cell_id_file_path", None
+        ),
+        serial_sampling_seed_metadata=getattr(
+            bulk_generator, "serial_sampling_seed_metadata", None
+        ),
+    )
+    if rebuild_marker is not None:
+        rebuild_marker.unlink()
+
+    return str(generated_bulk_gep_fp)
 
 
 # --- 3. Internal Helper Functions ---
-def _write_statistics_summary(path, dataset_name, generation, generator,
-                              max_batches, gene_filtering):
-    """Publish a completed statistics report without overwriting a previous run."""
-    space = generator.filtering_space
-    total = generator.gep_filtering_input_n_samples
-    kept = generator.gep_filtering_kept_n_samples
-    generation_settings = {
-        key: value for key, value in vars(generation).items()
-        if key not in ("filtering_space", "log_file_path")
-    }
-    generation_settings["dirichlet_alpha_resolved"] = generator.resolved_dirichlet_alpha
-    summary = {
-        "dataset_name": dataset_name,
-        "dataset_type": "Mixed",
-        "simu_mode": "simulation_for_stat",
-        "sampling_method_prop": generation.sampling_method_prop,
-        "gep_filtering_enabled": generation.filtering,
-        "gep_filtering_method": generation.filtering_method,
-        "gep_filtering_n_subgroup": generation.n_subgroup,
-        "gep_pca_n_components": generation.pca_n_components,
-        "n_samples_target": generation.n_samples,
-        "max_batches": max_batches,
-        "processed_batches": generator.n_round,
-        "candidate_batch_size": generator.statistics_batch_size,
-        "stop_reason": (
-            "n_samples_reached" if kept >= generation.n_samples else "max_batches_reached"
-        ),
-        "gep_filtering_input_n_samples": total,
-        "gep_filtering_kept_n_samples": kept,
-        "gep_filtering_removed_n_samples": total - kept,
-        "gep_filtering_acceptance_rate": kept / total if total else None,
-        "gep_filtering_input_n_samples_by_cancer_type":
-            generator.gep_filtering_input_n_samples_by_cancer_type,
-        "gep_filtering_kept_n_samples_by_cancer_type":
-            generator.gep_filtering_kept_n_samples_by_cancer_type,
-        "gep_filtering_acceptance_rate_by_cancer_type":
-            generator.gep_filtering_acceptance_rate_by_cancer_type,
-        "gep_filtering_n_pcs_min": generator.gep_filtering_n_pcs_min,
-        "gep_filtering_n_pcs_max": generator.gep_filtering_n_pcs_max,
-        "gep_filtering_subgroup_pca_batches": generator.gep_filtering_subgroup_pca_batches,
-        "gep_filtering_reference_n_samples": space.reference_sample_count,
-        "selected_n_genes": len(space.genes),
-        "filtering_identity": space.identity,
-        "generation": generation_settings,
-        "gene_filtering": vars(gene_filtering),
-        **getattr(space, "reference_variance_metadata", {}),
-        **space.stats(),
-    }
-    if space.gep_filtering_parameters_by_cancer_type is not None:
-        summary["gep_filtering_parameters_by_cancer_type"] = (
-            space.gep_filtering_parameters_by_cancer_type
-        )
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        with temporary.open("x", encoding="utf-8") as handle:
-            json.dump(summary, handle, indent=2, default=str, allow_nan=False)
-        os.link(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-    return path
-
-
-def _safe_filename(text: str) -> str:
-    sanitized = "".join(ch if ch.isalnum() or ch in ("_", "-", ".") else "_" for ch in str(text))
-    while "__" in sanitized:
-        sanitized = sanitized.replace("__", "_")
-    return sanitized.strip("_") or "unknown"
 
 
 def _save_gep_distance_distribution(
@@ -3031,81 +2712,14 @@ def _calculate_full_gene_cell_prop_correlation(
     return result_file_path
 
 
-def _build_filtered_h5ad_path(
-    generated_bulk_gep_fp: str | Path,
-    filtering_type: str,
-    filtered_dataset_postfix: str | None,
-) -> Path:
-    generated_bulk_gep_fp = Path(generated_bulk_gep_fp)
-    postfix = filtered_dataset_postfix
-    if postfix in (None, ""):
-        postfix = f"filtered_by_{filtering_type}"
-    postfix = str(postfix).strip("_")
-    return generated_bulk_gep_fp.with_name(f"{generated_bulk_gep_fp.stem}_{postfix}{generated_bulk_gep_fp.suffix}")
-
-
-def _post_gep_rebuild_marker_path(result_dir: str | Path) -> Path:
-    return Path(result_dir) / ".post_gep_quantile_rebuild.json"
-
-
-def _write_json_atomically(path: Path, value: Dict[str, Any]) -> None:
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
-
-
 def _post_gep_rebuild_artifacts(
     dataset_name: str, output: Path, filtering_space: FixedGeneFilter,
 ) -> List[Path]:
     """Find only artifacts owned by the post-GEP quantile workflow."""
-    result_dir = Path(filtering_space.result_dir)
-    artifacts = [
-        output, output.with_suffix(".metadata.json"),
-        output.with_name(output.name + ".tmp"),
-        result_dir / "gene_list_post_gep_quantile_range.csv",
-    ]
-    standard_model = re.compile(
-        r"comparison_pca_\d+_post_gep_quantile_range(?:_all_tcga)?"
-        r"(?:\.joblib|\.csv|\.metadata\.json|_gene_loadings_sorted_PC1\.csv)"
+    return _collect_post_gep_rebuild_artifacts(
+        dataset_name, output, filtering_space, safe_filename=_safe_filename,
+        fixed_filter_type=FixedGeneFilter,
     )
-    standard_plot = re.compile(
-        re.escape(f"{dataset_name}_PCA_with_TCGA_{filtering_space.workflow_version}"
-                  "_post_gep_quantile_range")
-        + r"(?:_all_tcga)?_PC\d+_PC\d+\.png"
-    )
-    if result_dir.exists():
-        artifacts.extend(
-            path for path in result_dir.iterdir()
-            if standard_model.fullmatch(path.name) or standard_plot.fullmatch(path.name)
-        )
-    for sampled_dir in (
-        result_dir / "post_gep_quantile_pca_by_sample_count",
-        result_dir / "post_gep_quantile_all_tcga_pca_by_sample_count",
-        result_dir / "post_gep_quantile_all_tcga_pca_by_sample_count_randomized",
-    ):
-        if sampled_dir.is_symlink():
-            raise ValueError(f"Post-GEP PCA directory must not be a symlink: {sampled_dir}")
-        if not sampled_dir.is_dir():
-            continue
-        sampled_model = re.compile(
-            r"comparison_pca_\d+_n\d+"
-            r"(?:\.joblib|\.csv|\.metadata\.json|_gene_loadings_sorted_PC1\.csv)"
-        )
-        sampled_plot = re.compile(
-            re.escape(f"{_safe_filename(dataset_name)}_PCA_with_TCGA_"
-                      f"{FixedGeneFilter.workflow_version}")
-            + r"_n\d+_PC\d+_PC\d+\.png"
-        )
-        artifacts.extend(
-            path for path in sampled_dir.iterdir()
-            if sampled_model.fullmatch(path.name) or sampled_plot.fullmatch(path.name)
-        )
-    for path in artifacts:
-        if path.is_symlink():
-            raise ValueError(f"Post-GEP artifact must not be a symlink: {path}")
-        if path.exists() and not path.is_file():
-            raise ValueError(f"Post-GEP artifact must be a regular file: {path}")
-    return sorted({path.absolute() for path in artifacts if path.exists()})
 
 
 def _prepare_post_gep_quantile_rebuild(
@@ -3115,124 +2729,14 @@ def _prepare_post_gep_quantile_rebuild(
     filtering_space: FixedGeneFilter,
 ) -> Path | None:
     """Archive old derived outputs after explicit removal of the filtered H5AD."""
-    generated_file = Path(generated_file).absolute()
-    result_dir = Path(filtering_space.result_dir).absolute()
-    marker = _post_gep_rebuild_marker_path(result_dir)
-    enabled = (
-        gene_params.enabled
-        and gene_params.filtering_type == "high_corr_gene_and_quantile_range"
+    return _prepare_post_gep_rebuild(
+        dataset_name, generated_file, gene_params, filtering_space,
+        collect_artifacts=_post_gep_rebuild_artifacts,
+        marker_path=_post_gep_rebuild_marker_path,
+        filtered_path=_build_filtered_h5ad_path,
+        write_json=_write_json_atomically,
+        hash_identity=identity_hash,
     )
-    if not enabled:
-        if marker.exists():
-            raise ValueError(
-                f"An unfinished post-GEP rebuild exists at {marker}; "
-                "resume it with the original filtering configuration."
-            )
-        return None
-    output = _build_filtered_h5ad_path(
-        generated_file, gene_params.filtering_type, gene_params.filtered_dataset_postfix
-    )
-    if not marker.exists():
-        summary_path = result_dir / "mixed_dataset_summary.json"
-        if summary_path.exists():
-            try:
-                previous_summary = json.loads(summary_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise ValueError(f"Unreadable Mixed dataset summary: {summary_path}") from exc
-            recorded_filtered = previous_summary.get("filtered_bulk_gep_file")
-            if recorded_filtered and Path(recorded_filtered).resolve() != output.resolve():
-                raise ValueError(
-                    "The filtered output path differs from the previous Mixed summary. "
-                    "Keep the original filtered dataset postfix or use a new dataset name."
-                )
-        if output.exists():
-            return None
-
-    identity = json.loads(json.dumps({
-        "dataset_name": dataset_name,
-        "generated_file": str(generated_file),
-        "filtered_file": str(output),
-        "filtering_identity_hash": identity_hash(filtering_space.identity),
-        "quantile_range": gene_params.quantile_range,
-        "quantile_columns": gene_params.q_col_name,
-        "plot_pca": gene_params.plot_pca,
-        "pca_n_components": gene_params.pca_n_components,
-        "pca_figsize": gene_params.pca_figsize,
-        "n_sample_for_pca": gene_params.n_sample_for_pca,
-        "pca_sample_seed": getattr(gene_params, "pca_sample_seed", None),
-        "incremental_pca_batch_size": getattr(gene_params, "incremental_pca_batch_size", None),
-    }, default=str))
-    if marker.exists():
-        try:
-            state = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"Unreadable post-GEP rebuild journal: {marker}") from exc
-        if state.get("identity") != identity:
-            raise ValueError(
-                f"Post-GEP rebuild configuration differs from unfinished journal {marker}; "
-                "resume with the original configuration."
-            )
-    else:
-        state = {"identity": identity, "phase": "new"}
-
-    if state.get("phase") in ("new", "processing"):
-        backup = result_dir / "post_gep_quantile_backups" / uuid.uuid4().hex
-        artifacts = _post_gep_rebuild_artifacts(
-            dataset_name, output, filtering_space
-        )
-        state.update(
-            phase="archiving",
-            backup_dir=str(backup),
-            artifacts=[str(path) for path in artifacts],
-        )
-        _write_json_atomically(marker, state)
-    elif state.get("phase") != "archiving":
-        raise ValueError(f"Invalid post-GEP rebuild journal state: {marker}")
-
-    backup = Path(state["backup_dir"])
-    backup_root = result_dir / "post_gep_quantile_backups"
-    if backup.parent != backup_root or not re.fullmatch(r"[0-9a-f]{32}", backup.name):
-        raise ValueError(f"Invalid post-GEP backup location in {marker}.")
-    if backup_root.is_symlink() or backup.is_symlink():
-        raise ValueError(f"Post-GEP backup directory must not be a symlink: {backup}")
-    backup.mkdir(parents=True, exist_ok=True)
-    summary_path = result_dir / "mixed_dataset_summary.json"
-    summary_backup = backup / "mixed_dataset_summary.json"
-    if summary_path.is_file() and not summary_backup.exists():
-        shutil.copy2(summary_path, summary_backup)
-
-    if summary_path.exists():
-        try:
-            summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"Unreadable Mixed dataset summary: {summary_path}") from exc
-        summary["status"] = "post_gep_quantile_rebuild_in_progress"
-        _write_json_atomically(summary_path, summary)
-
-    owned = set(_post_gep_rebuild_artifacts(
-        dataset_name, output, filtering_space
-    ))
-    for source_str in state["artifacts"]:
-        source = Path(source_str)
-        try:
-            relative = source.relative_to(generated_file.parent)
-        except ValueError as exc:
-            raise ValueError(f"Invalid post-GEP artifact path in {marker}: {source}") from exc
-        if ".." in relative.parts:
-            raise ValueError(f"Invalid post-GEP artifact path in {marker}: {source}")
-        target = backup / "artifacts" / relative
-        if source.exists():
-            if source not in owned or target.exists():
-                raise ValueError(f"Invalid or conflicting post-GEP artifact in {marker}: {source}")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            source.replace(target)
-        elif not target.exists():
-            raise ValueError(f"Post-GEP rebuild artifact is missing from source and backup: {source}")
-
-    state["phase"] = "processing"
-    _write_json_atomically(marker, state)
-    logging.info("Archived post-GEP quantile artifacts in %s", backup)
-    return marker
 
 
 def _post_gep_gene_quantile_filter(
@@ -3242,201 +2746,18 @@ def _post_gep_gene_quantile_filter(
     cached_refilter_metadata: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Filter accepted profiles by per-gene D1 quantiles and renormalize."""
-    import anndata as ad
-    from scipy.sparse import issparse
-
-    bulk = ad.read_h5ad(generated_file)
-    if bulk.var_names.tolist() != filtering_space.genes:
-        raise ValueError("Accepted artifact gene order differs from the fixed gene list G.")
-    if bulk.n_obs == 0:
-        raise ValueError("Post-GEP gene quantile filtering requires accepted samples.")
-    if bulk.obs_names.has_duplicates:
-        raise ValueError("Accepted Mixed artifact contains duplicate sample IDs.")
-    if filtering_space.output_reference_log.columns.tolist() != filtering_space.genes:
-        raise ValueError("TCGA reference gene order differs from the output gene list.")
-
-    bulk_values = bulk.X.toarray() if issparse(bulk.X) else np.asarray(bulk.X)
-    bulk_log = pd.DataFrame(
-        bulk_values,
-        index=bulk.obs_names,
-        columns=bulk.var_names,
+    return _filter_post_gep_quantiles(
+        generated_file, gene_params, filtering_space, cached_refilter_metadata,
+        quantile_selector=get_gene_list_filtered_by_quantile_range,
+        marker_path=_post_gep_rebuild_marker_path,
+        read_gene_list=_read_gene_list_file,
+        hash_identity=identity_hash,
+        filtered_path=_build_filtered_h5ad_path,
+        validate_artifact=validate_metadata,
+        normalize_profiles=normalize_selected,
+        transform_log=log2_transform,
+        write_artifact_metadata=write_metadata,
     )
-    if not np.isfinite(bulk_values).all() or (bulk_values < 0).any():
-        raise ValueError("Accepted Mixed artifact contains negative or non-finite log expression.")
-
-    bulk_for_quantiles = bulk_log if len(bulk_log) > 1 else bulk_log.iloc[0]
-    passing_genes = get_gene_list_filtered_by_quantile_range(
-        bulk_exp=bulk_for_quantiles,
-        tcga_exp=filtering_space.output_reference_log,
-        quantile_range=gene_params.quantile_range,
-        q_col_name=gene_params.q_col_name,
-    )
-    passing = set(passing_genes)
-    protected_output_markers = set(
-        getattr(gene_params, "output_marker_genes", ()) or ()
-    ).intersection(filtering_space.genes)
-    final_genes = [
-        gene for gene in filtering_space.genes
-        if gene in passing or gene in protected_output_markers
-    ]
-    if not final_genes:
-        if _post_gep_rebuild_marker_path(filtering_space.result_dir).exists():
-            raise ValueError(
-                "Post-GEP gene quantile filtering retained no genes. The unfinished "
-                "rebuild is bound to its current configuration; use a new dataset "
-                "name/output location to try a different quantile range."
-            )
-        raise ValueError(
-            "Post-GEP gene quantile filtering retained no genes. "
-            "Relax gene_filtering_quantile_range or use another dataset."
-        )
-
-    gene_list_file = filtering_space.result_dir / "gene_list_post_gep_quantile_range.csv"
-    if gene_list_file.exists():
-        existing_genes = _read_gene_list_file(gene_list_file)
-        if existing_genes != final_genes:
-            raise ValueError(
-                f"Stored post-GEP gene list differs from the current result: {gene_list_file}. "
-                "Use a new dataset name/output location."
-            )
-
-    bulk_hash = identity_hash(
-        pd.util.hash_pandas_object(bulk_log, index=True).tolist()
-    )
-    if (
-        cached_refilter_metadata is not None
-        and cached_refilter_metadata.get("expected_accepted_bulk_hash")
-        and cached_refilter_metadata["expected_accepted_bulk_hash"] != bulk_hash
-    ):
-        raise ValueError(
-            "Accepted Mixed H5AD expression changed since the previous filtered output; "
-            "refiltering was stopped."
-        )
-    artifact_filtering_identity = json.loads(
-        json.dumps(filtering_space.identity, default=str)
-    )
-    if cached_refilter_metadata is not None:
-        source_generation_identity = cached_refilter_metadata.get(
-            "source_generation_identity"
-        )
-        if source_generation_identity is None:
-            artifact_filtering_identity.pop("generation", None)
-        else:
-            artifact_filtering_identity["generation"] = source_generation_identity
-    artifact_identity = {
-        "filtering_identity": artifact_filtering_identity,
-        "gene_filtering_type": gene_params.filtering_type,
-        "gene_filtering_quantile_range": list(gene_params.quantile_range),
-        "gene_filtering_quantile_columns": list(gene_params.q_col_name),
-        "always_keep_core_marker_genes": bool(
-            getattr(gene_params, "always_keep_core_marker_genes", False)
-        ),
-        "protected_output_marker_genes": sorted(protected_output_markers),
-        "accepted_bulk_file": str(Path(generated_file).resolve()),
-        "accepted_bulk_hash": bulk_hash,
-        "fixed_gene_list_hash": filtering_space.gene_hash,
-        "final_gene_list_hash": identity_hash(final_genes),
-        "output_definition": "post-gep-G2-row-sum-1e6-log2p1-v1",
-    }
-    if cached_refilter_metadata is not None:
-        artifact_identity["cached_post_gep_refilter"] = {
-            "source_filtering_identity_hash":
-                cached_refilter_metadata["source_filtering_identity_hash"],
-            "protected_output_marker_genes": list(
-                cached_refilter_metadata["protected_output_marker_genes"]
-            ),
-            "source_generation_identity_hash": identity_hash(
-                source_generation_identity or {}
-            ),
-        }
-    output = _build_filtered_h5ad_path(
-        generated_file,
-        gene_params.filtering_type,
-        gene_params.filtered_dataset_postfix,
-    )
-    metadata_path = output.with_suffix(".metadata.json")
-    if output.exists() or metadata_path.exists():
-        validate_metadata(metadata_path, artifact_identity)
-        if not output.exists():
-            raise ValueError(
-                f"Post-GEP filtered H5AD is missing: {output}. "
-                "Use a new dataset name/output location."
-            )
-        existing = ad.read_h5ad(output, backed="r")
-        try:
-            if (
-                existing.var_names.tolist() != final_genes
-                or existing.obs_names.tolist() != bulk.obs_names.tolist()
-            ):
-                raise ValueError(
-                    "Stored post-GEP filtered H5AD differs from the current genes or samples. "
-                    "Use a new dataset name/output location."
-                )
-        finally:
-            existing.file.close()
-    else:
-        gene_positions = pd.Index(filtering_space.genes).get_indexer(final_genes)
-        filtered = bulk[:, final_genes].copy()
-        filtered.X = np.empty((bulk.n_obs, len(final_genes)), dtype=np.float32)
-        batch_size = 4096
-        for start in range(0, bulk.n_obs, batch_size):
-            stop = min(start + batch_size, bulk.n_obs)
-            source_values = bulk.X[start:stop, gene_positions]
-            if issparse(source_values):
-                source_values = source_values.toarray()
-            source_values = np.asarray(source_values, dtype=np.float64)
-            if not np.isfinite(source_values).all() or (source_values < 0).any():
-                raise ValueError(
-                    f"Accepted Mixed samples {bulk.obs_names[start:stop].tolist()[:5]} "
-                    "contain invalid expression values."
-                )
-            linear = np.expm1(source_values * np.log(2.0))
-            row_sums = linear.sum(axis=1)
-            invalid_rows = ~np.isfinite(row_sums) | (row_sums <= 0)
-            if invalid_rows.any():
-                sample_ids = bulk.obs_names[start:stop][invalid_rows].tolist()
-                raise ValueError(
-                    "Post-GEP gene filtering leaves nonpositive or non-finite "
-                    f"expression totals for samples: {sample_ids[:10]}."
-                )
-            linear_frame = pd.DataFrame(
-                linear,
-                index=bulk.obs_names[start:stop],
-                columns=final_genes,
-            )
-            normalized = normalize_selected(
-                linear_frame,
-                final_genes,
-                "Post-GEP filtered profiles",
-            )
-            filtered.X[start:stop] = log2_transform(normalized).to_numpy(
-                dtype=np.float32,
-                copy=False,
-            )
-        temporary_output = output.with_name(output.name + ".tmp")
-        filtered.write_h5ad(temporary_output, compression="gzip")
-        temporary_output.replace(output)
-        write_metadata(metadata_path, artifact_identity)
-
-    if not gene_list_file.exists():
-        gene_list_file.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame({"gene_name": final_genes}).to_csv(gene_list_file, index=False)
-
-    return {
-        "filtered_bulk_gep_file": str(output),
-        "gene_list_file": str(gene_list_file),
-        "fixed_gene_list_file": str(filtering_space.gene_list_file),
-        "post_gep_gene_quantile_filter": {
-            "quantile_range": list(gene_params.quantile_range),
-            "gene_count_before": len(filtering_space.genes),
-            "gene_count_after": len(final_genes),
-            "gene_count_removed": len(filtering_space.genes) - len(final_genes),
-            "artifact_identity_hash": identity_hash(artifact_identity),
-            "gene_list_file": str(gene_list_file),
-            "filtered_bulk_gep_file": str(output),
-            "expression_space": "normalized-log2-tpm-plus-1",
-        },
-    }
 
 
 def _plot_post_gep_gene_quantile_pca(
@@ -3605,58 +2926,6 @@ def _plot_post_gep_gene_quantile_pca(
         "post_gep_quantile_pca_plot_file": str(figure),
         "post_gep_quantile_pca_runs": [],
     }
-
-
-def _nested_pca_sample_indices(
-    n_samples: int, sample_counts: Tuple[int, ...], seed: int
-) -> Dict[int, np.ndarray]:
-    permutation = np.random.default_rng(seed).permutation(n_samples)
-    return {count: np.sort(permutation[:count]) for count in sample_counts}
-
-
-def _comparison_plot_inputs(coordinates, n_simulated, dataset_name, reference_color_code):
-    if reference_color_code is None:
-        labels = [dataset_name] * n_simulated + ["TCGA"] * (len(coordinates) - n_simulated)
-        return coordinates.copy(), np.asarray(labels)
-    reference_colors = np.asarray(reference_color_code)
-    if reference_colors.ndim != 1 or len(reference_colors) != len(coordinates) - n_simulated:
-        raise ValueError("PCA reference plot labels must match the reference sample count.")
-    labels = np.asarray([dataset_name] * n_simulated + reference_colors.tolist())
-    # Draw the selected cohort last so it remains visible over other TCGA points.
-    selected = np.flatnonzero(np.char.startswith(reference_colors.astype(str), "TCGA selected ("))
-    others = np.flatnonzero(~np.char.startswith(reference_colors.astype(str), "TCGA selected ("))
-    order = np.concatenate((np.arange(n_simulated), n_simulated + others, n_simulated + selected))
-    return coordinates.iloc[order].copy(), labels[order]
-
-
-def _pca_batch_slices(n_rows: int, batch_size: int, min_batch_size: int) -> List[Tuple[int, int]]:
-    if batch_size < min_batch_size:
-        raise ValueError("PCA batch size must be at least the number of components.")
-    if n_rows < min_batch_size:
-        raise ValueError(
-            f"IncrementalPCA needs at least {min_batch_size} combined samples; found {n_rows}."
-        )
-    sizes = [batch_size] * (n_rows // batch_size)
-    remainder = n_rows % batch_size
-    if remainder:
-        sizes.append(remainder)
-    if sizes and sizes[-1] < min_batch_size:
-        if len(sizes) == 1:
-            sizes[0] = n_rows
-        else:
-            deficit = min_batch_size - sizes[-1]
-            if sizes[-2] - deficit < min_batch_size:
-                sizes[-2] += sizes[-1]
-                sizes.pop()
-            else:
-                sizes[-2] -= deficit
-                sizes[-1] = min_batch_size
-    slices = []
-    start = 0
-    for size in sizes:
-        slices.append((start, start + size))
-        start += size
-    return slices
 
 
 def _effective_pca_sample_counts(
@@ -4620,221 +3889,6 @@ def _load_gep_filtering_pca_metadata(
         return None, None
 
 
-def _write_mixed_n_base_distribution(
-    dataset_name: str,
-    result_dir: Path,
-    generated_n_samples: int | None,
-    generated_cell_fraction_fp: str | Path,
-    sampled_sct_cell_id_file: str | Path,
-    n_base_assignment_file: str | Path,
-    n_base_values: List[int],
-) -> Dict[str, Any]:
-    """Write the selected SCT n_base distribution grouped by Mixed fractions."""
-    fraction_path = Path(generated_cell_fraction_fp)
-    selected_path = Path(sampled_sct_cell_id_file)
-    assignment_path = Path(n_base_assignment_file)
-    for label, path in (
-        ("Mixed cell fractions", fraction_path),
-        ("selected SCT GEP metadata", selected_path),
-        ("SCT n_base assignments", assignment_path),
-    ):
-        if not path.exists():
-            raise FileNotFoundError(
-                f'Mixed dataset "{dataset_name}" cannot build its n_base distribution: '
-                f"{label} file is missing: {path}."
-            )
-
-    try:
-        fractions = pd.read_csv(fraction_path, index_col=0)
-        selected = pd.read_csv(selected_path, index_col=0)
-        assignments = pd.read_csv(assignment_path, index_col=0)
-    except (OSError, ValueError, pd.errors.ParserError) as exc:
-        raise ValueError(
-            f'Mixed dataset "{dataset_name}" cannot read the metadata required for '
-            f"its n_base distribution: {exc}"
-        ) from exc
-
-    required_selected_columns = {"cell_type", "selected_cell_id"}
-    missing_columns = required_selected_columns.difference(selected.columns)
-    if missing_columns:
-        raise ValueError(
-            f"Selected SCT GEP metadata {selected_path} is missing columns: "
-            f"{sorted(missing_columns)}."
-        )
-    if selected.index.hasnans or fractions.index.hasnans or assignments.index.hasnans:
-        raise ValueError("n_base distribution metadata contains missing sample or profile IDs.")
-
-    selected.index = selected.index.astype(str)
-    fractions.index = fractions.index.astype(str)
-    assignments.index = assignments.index.astype(str)
-    fractions.columns = fractions.columns.astype(str)
-    if not fractions.index.is_unique:
-        raise ValueError(f"Mixed cell-fraction file {fraction_path} has duplicate sample IDs.")
-    if not assignments.index.is_unique:
-        raise ValueError(f"SCT n_base assignment file {assignment_path} has duplicate profile IDs.")
-    if assignments.columns.tolist() != ["n_base"]:
-        raise ValueError(
-            f"SCT n_base assignment file {assignment_path} must contain only an n_base column."
-        )
-    if fractions.columns.has_duplicates:
-        raise ValueError(f"Mixed cell-fraction file {fraction_path} has duplicate cell-type columns.")
-
-    if selected["cell_type"].isna().any():
-        raise ValueError(f"Selected SCT GEP metadata {selected_path} has missing cell types.")
-    selected["cell_type"] = selected["cell_type"].astype(str)
-    selected_ids = selected["selected_cell_id"].astype(str)
-    invalid_selected_ids = (
-        selected["selected_cell_id"].isna()
-        | selected_ids.str.strip().eq("")
-        | selected_ids.str.contains(";", regex=False)
-    )
-    if invalid_selected_ids.any():
-        raise ValueError(
-            f"Selected SCT GEP metadata {selected_path} must contain exactly one "
-            "nonempty selected SCT GEP ID per sample and cell type."
-        )
-
-    if set(selected["cell_type"]) != set(fractions.columns):
-        raise ValueError(
-            f"Selected cell types in {selected_path} do not match fraction columns "
-            f"in {fraction_path}."
-        )
-    missing_samples = fractions.index.difference(selected.index)
-    extra_samples = selected.index.unique().difference(fractions.index)
-    if len(missing_samples) or len(extra_samples):
-        raise ValueError(
-            f"Selected SCT GEP metadata {selected_path} does not align with Mixed "
-            f"sample IDs in {fraction_path} (missing={missing_samples[:5].tolist()}, "
-            f"extra={extra_samples[:5].tolist()})."
-        )
-
-    pair_index = pd.MultiIndex.from_arrays(
-        [selected.index, selected["cell_type"]],
-        names=["sample_id", "cell_type"],
-    )
-    if pair_index.has_duplicates:
-        raise ValueError(
-            f"Selected SCT GEP metadata {selected_path} has duplicate sample/cell-type rows."
-        )
-    expected_rows = len(fractions) * len(fractions.columns)
-    if len(selected) != expected_rows:
-        raise ValueError(
-            f"Selected SCT GEP metadata {selected_path} has {len(selected)} rows; "
-            f"expected one row for each of {expected_rows} Mixed sample/cell-type pairs."
-        )
-
-    try:
-        fraction_matrix = fractions.to_numpy(dtype=np.float64)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Mixed cell-fraction file {fraction_path} contains nonnumeric values.") from exc
-    if (
-        not np.isfinite(fraction_matrix).all()
-        or (fraction_matrix < 0).any()
-        or (fraction_matrix > 1).any()
-    ):
-        raise ValueError(
-            f"Mixed cell-fraction file {fraction_path} contains values outside finite [0, 1]."
-        )
-    fraction_rows = fractions.index.get_indexer(selected.index)
-    fraction_columns = fractions.columns.get_indexer(selected["cell_type"])
-    if (fraction_rows < 0).any() or (fraction_columns < 0).any():
-        raise ValueError(
-            f"Selected SCT GEP metadata {selected_path} cannot be aligned to "
-            f"cell fractions in {fraction_path}."
-        )
-    selected_fractions = fraction_matrix[fraction_rows, fraction_columns]
-
-    try:
-        assignment_values = pd.to_numeric(
-            assignments["n_base"], errors="raise"
-        ).to_numpy(dtype=np.float64)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(
-            f"SCT n_base assignment file {assignment_path} contains nonnumeric values."
-        ) from exc
-    if (
-        not np.isfinite(assignment_values).all()
-        or (assignment_values <= 0).any()
-        or (assignment_values != np.floor(assignment_values)).any()
-    ):
-        raise ValueError(
-            f"SCT n_base assignment file {assignment_path} must contain positive integers."
-        )
-    configured_values = [int(value) for value in n_base_values]
-    if len(configured_values) < 2 or len(set(configured_values)) != len(configured_values):
-        raise ValueError("n_base distribution requires at least two distinct configured values.")
-    assignments["n_base"] = assignment_values.astype(np.int64)
-    if not assignments["n_base"].isin(configured_values).all():
-        raise ValueError(
-            f"SCT n_base assignments in {assignment_path} do not match the configured "
-            f"values {configured_values}."
-        )
-
-    assignment_positions = assignments.index.get_indexer(selected_ids)
-    if (assignment_positions < 0).any():
-        missing_profiles = selected_ids.iloc[np.flatnonzero(assignment_positions < 0)].unique()
-        raise ValueError(
-            f"Selected SCT GEP IDs in {selected_path} are missing from assignment "
-            f"file {assignment_path}: {missing_profiles[:5].tolist()}."
-        )
-
-    observations = pd.DataFrame({
-        "cell_type": selected["cell_type"].to_numpy(),
-        "cell_fraction_group": np.where(selected_fractions >= 0.01, ">=0.01", "<0.01"),
-        "n_base": assignments["n_base"].to_numpy()[assignment_positions],
-    })
-    group_sample_counts = observations.groupby(
-        ["cell_type", "cell_fraction_group"], sort=False
-    ).size()
-    n_base_counts = observations.groupby(
-        ["cell_type", "cell_fraction_group", "n_base"], sort=False
-    ).size()
-
-    records = []
-    fraction_groups = [">=0.01", "<0.01"]
-    for cell_type in fractions.columns:
-        for fraction_group in fraction_groups:
-            group_sample_count = int(group_sample_counts.get((cell_type, fraction_group), 0))
-            for n_base in configured_values:
-                count = int(n_base_counts.get((cell_type, fraction_group, n_base), 0))
-                records.append({
-                    "cell_type": cell_type,
-                    "cell_fraction_group": fraction_group,
-                    "n_base": n_base,
-                    "count": count,
-                    "proportion": (
-                        count / group_sample_count if group_sample_count else np.nan
-                    ),
-                    "group_sample_count": group_sample_count,
-                })
-
-    if generated_n_samples is not None and len(fractions) != generated_n_samples:
-        raise ValueError(
-            f"Mixed cell-fraction file {fraction_path} has {len(fractions)} samples, "
-            f"but the generated dataset has {generated_n_samples}."
-        )
-    result_dir.mkdir(parents=True, exist_ok=True)
-    distribution_path = result_dir / "n_base_distribution_by_cell_type.csv"
-    pd.DataFrame.from_records(records).to_csv(distribution_path, index=False)
-    return {
-        "n_base_distribution_file": str(distribution_path),
-        "n_base_distribution": {
-            "n_base_values": configured_values,
-            "source_n_base_assignment_file": str(assignment_path),
-            "cell_fraction_threshold": 0.01,
-            "cell_fraction_groups": {
-                ">=0.01": {"operator": ">=", "threshold": 0.01},
-                "<0.01": {"operator": "<", "threshold": 0.01},
-            },
-            "counting_unit": (
-                "one selected SCT GEP per accepted Mixed sample and cell type; "
-                "repeated selections count each time"
-            ),
-            "sample_count": len(fractions),
-        },
-    }
-
-
 def _build_mixed_dataset_summary(
     dataset_name: str,
     generated_bulk_gep_fp: str | Path,
@@ -4865,202 +3919,46 @@ def _build_mixed_dataset_summary(
     sampled_sct_cell_id_file: str | Path | None = None,
     serial_sampling_seed_metadata: Dict[str, Any] | None = None,
 ) -> Path:
-    summary_dir = _resolve_mixed_dataset_result_dir(generated_bulk_gep_fp, dataset_name)
-    check_dir(summary_dir)
-    summary_path = summary_dir / "mixed_dataset_summary.json"
-    if preserve_existing_gep_pca_metadata and summary_path.exists():
-        with open(summary_path, encoding="utf-8") as f:
-            existing_summary = json.load(f)
-        if existing_summary.get("generated_bulk_gep_file") == str(generated_bulk_gep_fp):
-            if gep_filtering_pca_target is None:
-                gep_filtering_pca_target = existing_summary.get("gep_pca_n_components")
-            if gep_filtering_n_pcs is None:
-                gep_filtering_n_pcs = existing_summary.get("gep_filtering_n_pcs")
-    if (
-        preserve_existing_gep_pca_metadata
-        and filtering_space is None
-        and gep_filtering.enabled
-        and gep_filtering.filtering_in_pca_space
-        and (gep_filtering_pca_target is None or gep_filtering_n_pcs is None)
-    ):
-        cache_target = (
-            gep_filtering_pca_target
-            if gep_filtering_pca_target is not None
-            else gep_filtering.pca_n_components
-        )
-        cached_target, cached_n_pcs = _load_gep_filtering_pca_metadata(
-            gep_filtering.reference_file,
-            cache_target,
-        )
-        if gep_filtering_pca_target is None:
-            gep_filtering_pca_target = cached_target
-        if gep_filtering_n_pcs is None:
-            gep_filtering_n_pcs = cached_n_pcs
-    if (
-        filtering_space is not None
-        and getattr(filtering_space, "gep_filtering_parameters_by_cancer_type", None) is not None
-    ):
-        gep_filtering_pca_target = gep_filtering.pca_n_components
-    if serial_sampling_seed_metadata is None and generated_bulk_gep_fp:
-        seed_path = Path(generated_bulk_gep_fp).with_suffix(".sampling-seed.json")
-        if seed_path.is_file():
-            serial_sampling_seed_metadata = json.loads(seed_path.read_text(encoding="utf-8"))
-    generated_shape = _get_h5ad_shape(generated_bulk_gep_fp)
-    filtered_shape = _get_h5ad_shape(postprocess_outputs.get("filtered_bulk_gep_file"))
-    gene_list_file = postprocess_outputs.get("gene_list_file")
-    filtered_gene_count = None
-    if gene_filtering.enabled and gene_list_file and Path(gene_list_file).exists():
-        filtered_gene_count = len(_read_gene_list_file(gene_list_file))
-    filtered_n_genes = filtered_shape[1] if filtered_shape else None
-    removed_n_genes = None
-    if gene_filtering.enabled and generated_shape:
-        filtered_gene_count_for_summary = (
-            filtered_n_genes if filtered_n_genes is not None else filtered_gene_count
-        )
-        if filtered_gene_count_for_summary is not None:
-            removed_n_genes = generated_shape[1] - filtered_gene_count_for_summary
-    n_base_distribution_metadata = {}
-    if n_base_values is not None and len(n_base_values) >= 2:
-        if n_base_assignment_file is None or sampled_sct_cell_id_file is None:
-            raise ValueError(
-                f'Mixed dataset "{dataset_name}" needs SCT assignment and selected-source '
-                "metadata to report variable n_base usage."
-            )
-        n_base_distribution_metadata = _write_mixed_n_base_distribution(
-            dataset_name=dataset_name,
-            result_dir=summary_dir,
-            generated_n_samples=generated_shape[0] if generated_shape else None,
-            generated_cell_fraction_fp=generated_cell_fraction_fp,
-            sampled_sct_cell_id_file=sampled_sct_cell_id_file,
-            n_base_assignment_file=n_base_assignment_file,
-            n_base_values=n_base_values,
-        )
-    summary = {
-        "dataset_name": dataset_name,
-        "dataset_type": "Mixed",
-        "sampling_method_prop": sampling_method_prop,
-        "dirichlet_alpha_source": dirichlet_alpha_source,
-        "dirichlet_alpha": dirichlet_alpha,
-        "dirichlet_sampling_seed": dirichlet_sampling_seed,
-        "generated_bulk_gep_file": str(generated_bulk_gep_fp),
-        "generated_cell_fraction_file": str(generated_cell_fraction_fp),
-        "generated_n_samples": generated_shape[0] if generated_shape else None,
-        "generated_n_genes": generated_shape[1] if generated_shape else None,
-        "gep_filtering_enabled": gep_filtering.enabled,
-        "gep_filtering_method": gep_filtering.filtering_method if gep_filtering.enabled else None,
-        "gep_pca_n_components": gep_filtering_pca_target,
-        "gep_filtering_n_pcs": gep_filtering_n_pcs,
-        "gep_filtering_n_pcs_min": gep_filtering_n_pcs_min,
-        "gep_filtering_n_pcs_max": gep_filtering_n_pcs_max,
-        "gep_filtering_subgroup_pca_batches": gep_filtering_subgroup_pca_batches,
-        "gep_filtering_input_n_samples": gep_filtering_input_n_samples,
-        "gep_filtering_kept_n_samples": gep_filtering_kept_n_samples,
-        "gep_filtering_kept_n_samples_by_cancer_type": (
-            gep_filtering_kept_n_samples_by_cancer_type
-        ),
-        "gep_filtering_input_n_samples_by_cancer_type": (
-            gep_filtering_input_n_samples_by_cancer_type
-        ),
-        "gep_filtering_acceptance_rate_by_cancer_type": (
-            gep_filtering_acceptance_rate_by_cancer_type
-        ),
-        "gep_filtering_removed_n_samples": gep_filtering_removed_n_samples,
-        "gene_filtering_enabled": gene_filtering.enabled,
-        "gene_filtering_type": gene_filtering.filtering_type if gene_filtering.enabled else None,
-        "always_keep_core_marker_genes": bool(
-            getattr(gene_filtering, "always_keep_core_marker_genes", False)
-        ) if gene_filtering.enabled else False,
-        "gene_filtering_reference_variance_threshold": gene_filtering.reference_variance_threshold,
-        "gene_filtering_correlation_reference_dataset": gene_filtering.correlation_reference_dataset,
-        "filtered_bulk_gep_file": postprocess_outputs.get("filtered_bulk_gep_file"),
-        "filtered_n_samples": filtered_shape[0] if filtered_shape else None,
-        "filtered_n_genes": filtered_n_genes,
-        "removed_n_genes": removed_n_genes,
-        "filtered_gene_count": filtered_gene_count,
-        "gene_list_file": gene_list_file,
-        "full_gene_corr_with_cell_fraction_file": postprocess_outputs.get(
-            "full_gene_corr_with_cell_fraction_file"
-        ),
-        "pca_model_file": postprocess_outputs.get("pca_model_file"),
-        "pca_data_file": postprocess_outputs.get("pca_data_file"),
-        "pca_plot_file": postprocess_outputs.get("pca_plot_file"),
-        "pca_gene_loadings_PC1_file": postprocess_outputs.get("pca_gene_loadings_PC1_file"),
-        "pca_runs": postprocess_outputs.get("pca_runs", []),
-        "post_gep_quantile_pca_runs": postprocess_outputs.get(
-            "post_gep_quantile_pca_runs", []
-        ),
-        "gep_filtering_distance_plot_png": postprocess_outputs.get("gep_filtering_distance_plot_png"),
-        "gep_filtering_distance_plot_svg": postprocess_outputs.get("gep_filtering_distance_plot_svg"),
-    }
-    summary.update(n_base_distribution_metadata)
-    if serial_sampling_seed_metadata is not None:
-        summary["mixed_serial_seed"] = serial_sampling_seed_metadata["seed"]
-        summary["mixed_serial_seed_source"] = serial_sampling_seed_metadata["source"]
-        summary["mixed_serial_seed_version"] = serial_sampling_seed_metadata["version"]
-    if retention_summary is not None:
-        summary.update(retention_summary)
-    for key in (
-        "post_gep_quantile_pca_model_file",
-        "post_gep_quantile_pca_data_file",
-        "post_gep_quantile_pca_plot_file",
-    ):
-        if postprocess_outputs.get(key) is not None:
-            summary[key] = postprocess_outputs[key]
-    post_gep_gene_quantile_filter = postprocess_outputs.get(
-        "post_gep_gene_quantile_filter"
+    """Publish the Mixed summary using the workflow's current dependencies."""
+    return _build_mixed_summary_impl(
+        dataset_name=dataset_name,
+        generated_bulk_gep_fp=generated_bulk_gep_fp,
+        generated_cell_fraction_fp=generated_cell_fraction_fp,
+        gep_filtering=gep_filtering,
+        gene_filtering=gene_filtering,
+        postprocess_outputs=postprocess_outputs,
+        sampling_method_prop=sampling_method_prop,
+        dirichlet_alpha_source=dirichlet_alpha_source,
+        dirichlet_alpha=dirichlet_alpha,
+        dirichlet_sampling_seed=dirichlet_sampling_seed,
+        gep_filtering_input_n_samples=gep_filtering_input_n_samples,
+        gep_filtering_kept_n_samples=gep_filtering_kept_n_samples,
+        gep_filtering_kept_n_samples_by_cancer_type=gep_filtering_kept_n_samples_by_cancer_type,
+        gep_filtering_input_n_samples_by_cancer_type=gep_filtering_input_n_samples_by_cancer_type,
+        gep_filtering_acceptance_rate_by_cancer_type=gep_filtering_acceptance_rate_by_cancer_type,
+        gep_filtering_removed_n_samples=gep_filtering_removed_n_samples,
+        retention_summary=retention_summary,
+        gep_filtering_pca_target=gep_filtering_pca_target,
+        gep_filtering_n_pcs=gep_filtering_n_pcs,
+        gep_filtering_n_pcs_min=gep_filtering_n_pcs_min,
+        gep_filtering_n_pcs_max=gep_filtering_n_pcs_max,
+        gep_filtering_subgroup_pca_batches=gep_filtering_subgroup_pca_batches,
+        preserve_existing_gep_pca_metadata=preserve_existing_gep_pca_metadata,
+        filtering_space=filtering_space,
+        n_base_values=n_base_values,
+        n_base_assignment_file=n_base_assignment_file,
+        sampled_sct_cell_id_file=sampled_sct_cell_id_file,
+        serial_sampling_seed_metadata=serial_sampling_seed_metadata,
+        result_dir_for_dataset=_resolve_mixed_dataset_result_dir,
+        ensure_directory=check_dir,
+        load_pca_metadata=_load_gep_filtering_pca_metadata,
+        read_h5ad_shape=_get_h5ad_shape,
+        read_gene_list=_read_gene_list_file,
+        write_n_base_distribution=_write_mixed_n_base_distribution,
+        hash_identity=identity_hash,
+        write_json=_write_json_atomically,
+        normalization_version=NORMALIZATION_VERSION,
     )
-    if post_gep_gene_quantile_filter is not None:
-        summary["fixed_gene_list_file"] = postprocess_outputs.get(
-            "fixed_gene_list_file"
-        )
-        summary["post_gep_gene_quantile_filter"] = post_gep_gene_quantile_filter
-    if filtering_space is not None:
-        if getattr(filtering_space, "gep_filtering_parameters_by_cancer_type", None) is not None:
-            summary["gep_filtering_parameters_by_cancer_type"] = (
-                filtering_space.gep_filtering_parameters_by_cancer_type
-            )
-        summary["gep_filtering_n_subgroup"] = (
-            getattr(filtering_space, "n_subgroup", None) if gep_filtering.enabled else None
-        )
-        summary["gep_filtering_reference_n_samples"] = (
-            getattr(filtering_space, "reference_sample_count", None)
-            if gep_filtering.enabled else None
-        )
-        summary.update(getattr(filtering_space, "reference_variance_metadata", {}))
-        summary_filtering_identity = json.loads(
-            json.dumps(filtering_space.identity, default=str)
-        )
-        summary_generation_identity = summary_filtering_identity.get("generation", {})
-        if summary_generation_identity.get("simu_method") == "mul":
-            configured_total_cell_number = summary_generation_identity.get(
-                "total_cell_number"
-            )
-            summary_generation_identity["configured_total_cell_number"] = (
-                configured_total_cell_number
-            )
-            summary_generation_identity["total_cell_number"] = 1
-        generation_identity = filtering_space.identity.get("generation", {})
-        segment_cap_metadata = generation_identity.get("segment_fraction_cap_metadata")
-        if segment_cap_metadata:
-            summary["segment_fraction_cap_metadata"] = segment_cap_metadata
-        summary.update({
-            "filtering_workflow_version": filtering_space.workflow_version,
-            "normalization_version": NORMALIZATION_VERSION,
-            "filtering_identity": summary_filtering_identity,
-            "filtering_cache_identity": identity_hash(filtering_space.identity),
-            "fixed_gene_list_hash": filtering_space.gene_hash,
-            "pre_selection_n_genes": filtering_space.generation_n_genes,
-            "shared_n_genes": filtering_space.shared_n_genes,
-            "selected_n_genes": len(filtering_space.genes),
-            "exported_n_genes": generated_shape[1] if generated_shape else None,
-            "removed_n_genes": filtering_space.generation_n_genes - len(filtering_space.genes),
-            "gep_filtering_pca_model_file": (
-                str(filtering_space.model_path) if filtering_space.pca is not None else None
-            ),
-            **filtering_space.stats(),
-        })
-    _write_json_atomically(summary_path, summary)
-    return summary_path
 
 
 def _run_sample_diversity_for_sct_dataset(
@@ -5239,24 +4137,6 @@ def get_gene_list_for_filtering(bulk_exp_file: str | Path, tcga_file: str | Path
         gene_list_df = pd.read_csv(result_file_path)
         gene_list = gene_list_df['gene_name'].to_list()
     return gene_list
-
-
-def _export_pca_gene_loadings(model, genes, model_path):
-    """Export one signed PC1/PC2 loading table in descending PC1 order."""
-    components = np.asarray(model.components_)
-    if components.shape[0] < 2 or components.shape[1] != len(genes):
-        raise ValueError("PCA loading shape does not match PC1/PC2 and ordered genes.")
-    if not np.isfinite(components[:2]).all():
-        raise ValueError("PCA loadings contain non-finite values.")
-    table = pd.DataFrame({
-        "gene_name": genes, "PC1_loading": components[0], "PC2_loading": components[1],
-    })
-    model_path = Path(model_path)
-    path = model_path.with_name(f"{model_path.stem}_gene_loadings_sorted_PC1.csv")
-    table.sort_values(
-        ["PC1_loading", "gene_name"], ascending=[False, True], kind="stable",
-    ).to_csv(path, index=False, float_format="%.17g")
-    return {"pca_gene_loadings_PC1_file": str(path)}
 
 
 def filtering_by_gene_list_and_pca_plot(bulk_exp: pd.DataFrame, tcga_exp: pd.DataFrame, gene_list: list,
