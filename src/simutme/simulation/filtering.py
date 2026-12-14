@@ -173,6 +173,39 @@ def validate_metadata(path, expected):
     return metadata
 
 
+def identity_differs_only_by_output_marker_retention(existing, expected):
+    """Return whether identities differ solely in the output-marker set."""
+    if not isinstance(existing, dict) or not isinstance(expected, dict) or existing == expected:
+        return False
+    existing_base = dict(existing)
+    expected_base = dict(expected)
+    existing_markers = existing_base.pop("always_keep_output_marker_genes", None)
+    expected_markers = expected_base.pop("always_keep_output_marker_genes", None)
+    return existing_base == expected_base and existing_markers != expected_markers
+
+
+def validate_metadata_allowing_marker_retention_change(path, expected):
+    """Accept a cache identity change limited to output-marker retention."""
+    path = Path(path)
+    try:
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Missing or unreadable filtering metadata: {path}. "
+            "Use a new dataset name/output location; old artifacts are not overwritten."
+        ) from exc
+
+    identity = metadata.get("identity")
+    if identity == expected:
+        return metadata, False
+    if identity_differs_only_by_output_marker_retention(identity, expected):
+        return metadata, True
+    raise ValueError(
+        f"Incompatible filtering metadata: {path}. "
+        "Use a new dataset name/output location; old artifacts are not overwritten."
+    )
+
+
 def write_metadata(path, identity, **metadata):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

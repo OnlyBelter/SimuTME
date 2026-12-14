@@ -4,6 +4,15 @@ This page records notable documentation, workflow, and implementation changes in
 `SimuTME`. Use it to track recent updates and to find the files and behaviors
 that changed on a given date.
 
+## December 14, 2026
+
+### Refilter cached Mixed profiles for output-marker retention
+
+After updating SimuTME, the same Mixed configuration can reuse accepted
+profiles when only the output-marker identity changed. Remove the existing
+post-quantile filtered H5AD to rebuild it; the accepted H5AD, cell fractions,
+and original filtering metadata remain unchanged.
+
 ## November 25, 2026
 
 ### Per-cancer-type retained sample limit

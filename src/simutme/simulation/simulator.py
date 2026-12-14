@@ -48,7 +48,8 @@ from .sampling_seeds import (
     validate_seed,
 )
 from .filtering import (
-    FixedGeneFilter, validate_gep_filtering_method, validate_metadata, write_metadata,
+    FixedGeneFilter, validate_gep_filtering_method, validate_metadata,
+    validate_metadata_allowing_marker_retention_change, write_metadata,
 )
 # from .nneighbors_shared_memory import parallel_sample_with_nearest_neighbors
 
@@ -790,9 +791,23 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                 self.serial_sampling_seed_metadata["seed"],
                 self.serial_sampling_seed_metadata["source"], seed_path,
             )
-        if config.mixed_candidate_workers:
+        filtering_prepared = False
+        if self.filtering_space is not None and self.generated_bulk_gep_fp.is_file():
+            if self.filtering_space.uses_subgroup_reference:
+                self.gep_filtering_pca_target = config.pca_n_components
+            self._prepare_filtering_artifacts(
+                config,
+                persist_filtering_metadata=False,
+            )
+            filtering_prepared = True
+
+        if (
+            config.mixed_candidate_workers
+            and not getattr(self, "_marker_only_filtering_identity_reuse", False)
+        ):
             self._validate_parallel_checkpoint()
-        if self.filtering_space is not None:
+
+        if self.filtering_space is not None and not filtering_prepared:
             if self.filtering_space.uses_subgroup_reference:
                 self.gep_filtering_pca_target = config.pca_n_components
             self._prepare_filtering_artifacts(config)
@@ -1053,8 +1068,11 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         if self.filtering_space is not None:
             self._save_filtering_metadata()
 
-    def _prepare_filtering_artifacts(self, config):
+    def _prepare_filtering_artifacts(self, config, *, persist_filtering_metadata=True):
         space = self.filtering_space
+        marker_only_identity_reuse = False
+        self._marker_only_filtering_identity_reuse = False
+        self._marker_only_source_filtering_identity = None
         generation = {
             item.name: getattr(config, item.name)
             for item in fields(config)
@@ -1114,7 +1132,26 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             if space.result_dir.exists() else []
         )
         if any(path.exists() for path in artifacts) or result_artifacts:
-            metadata = validate_metadata(self.filtering_metadata_path, space.identity)
+            try:
+                metadata = validate_metadata(self.filtering_metadata_path, space.identity)
+            except ValueError:
+                if not self.generated_bulk_gep_fp.is_file():
+                    raise
+                metadata, marker_only_identity_reuse = (
+                    validate_metadata_allowing_marker_retention_change(
+                        self.filtering_metadata_path,
+                        space.identity,
+                    )
+                )
+                if not marker_only_identity_reuse:
+                    raise
+                self._marker_only_source_filtering_identity = json.loads(
+                    json.dumps(metadata["identity"])
+                )
+                logger.info(
+                    "Reusing accepted Mixed H5AD after output-marker retention changed; "
+                    "generation and fixed-gene identities match."
+                )
             space.restore_stats(metadata.get("stats", {}))
             for key, value in metadata.get("generator_stats", {}).items():
                 setattr(self, key, value)
@@ -1139,8 +1176,29 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                     if not self.generated_cell_fraction_fp.exists():
                         raise ValueError("Accepted artifact has no cell fractions. Use a new output location.")
                     fractions = pd.read_csv(self.generated_cell_fraction_fp, index_col=0)
-                    if reader.get_h5ad().obs_names.tolist() != fractions.index.tolist():
+                    if len(fractions) != config.n_samples:
+                        raise ValueError(
+                            "Accepted artifact sample count differs from n_samples. "
+                            "Use a new output location."
+                        )
+                    accepted = reader.get_h5ad()
+                    if accepted.obs_names.tolist() != fractions.index.tolist():
                         raise ValueError("Accepted artifact and cell-fraction sample IDs differ. Use a new output location.")
+                    if not set(fractions.columns).issubset(accepted.obs.columns):
+                        raise ValueError(
+                            "Accepted artifact is missing cell-fraction columns. "
+                            "Use a new output location."
+                        )
+                    if not np.allclose(
+                        accepted.obs.loc[:, fractions.columns].to_numpy(dtype=np.float64),
+                        fractions.to_numpy(dtype=np.float64),
+                        rtol=1e-6,
+                        atol=1e-8,
+                    ):
+                        raise ValueError(
+                            "Accepted artifact cell fractions differ from the fraction file. "
+                            "Use a new output location."
+                        )
                 finally:
                     reader.get_h5ad().file.close()
             for artifact in space.additional_artifacts:
@@ -1151,7 +1209,13 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         if space.pca is not None:
             self.gep_filtering_pca_target = space.pca.n_components
             self.gep_filtering_n_pcs = int(space.pca.n_components_)
-        self._save_filtering_metadata()
+        self._marker_only_filtering_identity_reuse = marker_only_identity_reuse
+        if marker_only_identity_reuse:
+            logger.info(
+                "Preserving original filtering_metadata.json as generation provenance."
+            )
+        elif persist_filtering_metadata:
+            self._save_filtering_metadata()
 
     def _save_filtering_metadata(self):
         generator_stats = {
