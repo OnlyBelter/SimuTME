@@ -174,6 +174,12 @@ def validate_metadata(path, expected):
     return metadata
 
 
+_CACHED_REFILTER_MARKER_FIELDS = (
+    "always_keep_core_marker_genes",
+    "always_keep_output_marker_genes",
+)
+
+
 def identity_differs_only_in_cached_refilter_fields(
     existing, expected, *, allow_generation_difference=False,
 ):
@@ -182,7 +188,7 @@ def identity_differs_only_in_cached_refilter_fields(
         return False
     existing_base = dict(existing)
     expected_base = dict(expected)
-    ignored_keys = ["always_keep_output_marker_genes"]
+    ignored_keys = list(_CACHED_REFILTER_MARKER_FIELDS)
     if allow_generation_difference:
         ignored_keys.append("generation")
     differences = False
@@ -199,7 +205,7 @@ def _identity_differences(
     if isinstance(existing, dict) and isinstance(expected, dict):
         for key in sorted(set(existing) | set(expected), key=str):
             if not prefix and (
-                key == "always_keep_output_marker_genes"
+                key in _CACHED_REFILTER_MARKER_FIELDS
                 or (allow_generation_difference and key == "generation")
             ):
                 continue

@@ -93,7 +93,8 @@ def _make_marker_refilter_inputs(tmp_path):
     }
     source_identity = copy.deepcopy(space.identity)
     source_identity["generation"]["seed"] = 99
-    source_identity["always_keep_output_marker_genes"] = {
+    source_identity.pop("always_keep_output_marker_genes")
+    source_identity["always_keep_core_marker_genes"] = {
         "requested": list(DEFAULT_CORE_MARKER_GENE_LIST),
         "available": list(DEFAULT_CORE_MARKER_GENE_LIST),
     }
@@ -212,8 +213,14 @@ def _make_marker_refilter_inputs(tmp_path):
     )
 
 
-def test_cached_refilter_ignores_generation_and_output_marker_identity(tmp_path, caplog):
-    source = {"generation": {"seed": 3}, "always_keep_output_marker_genes": ["A"]}
+@pytest.mark.parametrize(
+    "saved_marker_key",
+    ["always_keep_core_marker_genes", "always_keep_output_marker_genes"],
+)
+def test_cached_refilter_ignores_generation_and_output_marker_identity(
+    tmp_path, caplog, saved_marker_key,
+):
+    source = {"generation": {"seed": 3}, saved_marker_key: ["A"]}
     expected = {"generation": {"seed": 4}, "always_keep_output_marker_genes": ["A", "B"]}
     path = tmp_path / "metadata.json"
     write_metadata(path, source, stats={})
@@ -279,6 +286,28 @@ def test_incompatible_metadata_logs_nested_identity_differences(tmp_path, caplog
     assert "current='new-reference'" in caplog.text
 
 
+def test_legacy_marker_key_does_not_hide_unrelated_identity_differences(tmp_path, caplog):
+    source = {
+        "always_keep_core_marker_genes": {"requested": ["A"]},
+        "reference": {"hash": "old", "always_keep_core_marker_genes": True},
+    }
+    expected = {
+        "always_keep_output_marker_genes": {"requested": ["A", "B"]},
+        "reference": {"hash": "new", "always_keep_core_marker_genes": False},
+    }
+    path = tmp_path / "metadata.json"
+    write_metadata(path, source)
+
+    with pytest.raises(ValueError, match="reference.hash"):
+        validate_metadata_for_cached_refilter(
+            path, expected, allow_generation_difference=True,
+        )
+    assert "reference.always_keep_core_marker_genes" in caplog.text
+    assert "reference.hash" in caplog.text
+    assert "Identity differences: always_keep_core_marker_genes" not in caplog.text
+    assert "always_keep_output_marker_genes" not in caplog.text
+
+
 def test_simulator_reuses_cached_refilter_without_rewriting_source_metadata(
     tmp_path, monkeypatch,
 ):
@@ -323,7 +352,8 @@ def test_simulator_reuses_cached_refilter_without_rewriting_source_metadata(
     current_identity = metadata["identity"]
     source_identity = copy.deepcopy(current_identity)
     source_identity["generation"]["seed"] = 999
-    source_identity["always_keep_output_marker_genes"] = {
+    source_identity.pop("always_keep_output_marker_genes")
+    source_identity["always_keep_core_marker_genes"] = {
         "requested": list(DEFAULT_CORE_MARKER_GENE_LIST),
         "available": list(DEFAULT_CORE_MARKER_GENE_LIST),
     }
@@ -358,6 +388,10 @@ def test_cached_refilter_reuses_accepted_h5ad_and_keeps_all_83_markers(
     inputs = _make_marker_refilter_inputs(tmp_path)
     accepted_before = inputs.generated_file.read_bytes()
     fractions_before = inputs.fraction_file.read_bytes()
+    artifact_path = inputs.output_file.with_suffix(".metadata.json")
+    artifact = json.loads(artifact_path.read_text())
+    artifact["identity"]["filtering_identity"]["generation"]["seed"] = 98
+    artifact_path.write_text(json.dumps(artifact), encoding="utf-8")
     monkeypatch.setattr(
         workflow,
         "get_gene_list_filtered_by_quantile_range",
@@ -416,6 +450,29 @@ def test_cached_refilter_reuses_accepted_h5ad_and_keeps_all_83_markers(
             "gene_list_post_gep_quantile_range.csv"
         )
     )
+
+
+def test_cached_refilter_rejects_unrelated_previous_artifact_identity(tmp_path):
+    inputs = _make_marker_refilter_inputs(tmp_path)
+    artifact_path = inputs.output_file.with_suffix(".metadata.json")
+    artifact = json.loads(artifact_path.read_text())
+    artifact["identity"]["filtering_identity"]["reference_hash"] = "changed"
+    artifact_path.write_text(json.dumps(artifact), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="previous post-filter metadata has an incompatible"):
+        workflow._run_cached_post_gep_refilter(
+            DATASET_NAME,
+            inputs.generated_file,
+            inputs.fraction_file,
+            3,
+            inputs.config,
+            inputs.gene_params,
+            inputs.filtering_space,
+            inputs.generator,
+        )
+    assert not workflow._post_gep_rebuild_marker_path(
+        inputs.filtering_space.result_dir
+    ).exists()
 
 
 def test_existing_filtered_h5ad_skips_cached_refilter(tmp_path, monkeypatch):
