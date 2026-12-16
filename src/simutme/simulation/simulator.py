@@ -1,28 +1,48 @@
 import hashlib
 import os
 import json
-import warnings
 import copy
+import multiprocessing
 from contextlib import contextmanager
 from time import perf_counter
 import numpy as np
 import pandas as pd
-from scipy import stats
-import multiprocessing
 from tqdm import tqdm
 from pathlib import Path
-from joblib import dump, load
 from dataclasses import dataclass, fields
-from sklearn.decomposition import PCA
-from sklearn.exceptions import InconsistentVersionWarning
 from typing import List, Dict, Union, Optional, Tuple, Any
 import logging
 logger = logging.getLogger(__name__)
 
 
-from ..utility import get_gene_list_filtered_by_quantile_range, get_quantile, check_dir
-from ..utility import ReadExp, ReadH5AD, ExpObj, QueryNeighbors, read_single_cell_type_dataset
-from ..utility import get_available_threads, non_log2cpm, log2_transform, get_cell_num, create_h5ad_dataset, print_msg, safe_pca_transform
+from ..utility import check_dir, get_gene_list_filtered_by_quantile_range
+from ..utility import ExpObj, ReadH5AD, read_single_cell_type_dataset
+from ..utility import (
+    get_available_threads,
+    log2_transform,
+    get_cell_num,
+    create_h5ad_dataset,
+    print_msg,
+    safe_pca_transform,
+)
+from .aggregation import (
+    aggregate_eager_bulk,
+    aggregate_lazy_sct_bulk,
+    map_cell_ids_to_expression,
+    sample_log_normal_noise,
+)
+from .legacy_filtering import filter_gep_by_reference, filter_simulated_geps
+from .staging import (
+    check_intermediate_generated_gep,
+    parallel_output_sizes,
+    prepare_filtering_artifacts,
+    resolve_active_expression_path,
+    resolve_expression_staging_path,
+    save_filtering_metadata,
+    save_parallel_checkpoint,
+    save_simulated_bulk_gep,
+    validate_parallel_checkpoint,
+)
 from .sampling import (
     estimate_dirichlet_alpha_from_pred_cell_props,
     flatten_cell_type2subtype,
@@ -31,8 +51,8 @@ from .sampling import (
     normalize_dirichlet_alpha,
     restrict_cell_type2subtype_to_output_types,
 )
-from .simu_helper import (sample_random, get_sample_id_random, sample_with_neighbors,
-                          should_use_neighbor_sampling, append_to_csv, SimuMethod, DatasetType,
+from .simu_helper import (sample_random, sample_with_neighbors,
+                          should_use_neighbor_sampling, SimuMethod, DatasetType,
                           NeighborSamplingScheme)
 from .nneighbors_shared_memory import NeighborData
 from .sampling_seeds import (
@@ -47,11 +67,7 @@ from .sampling_seeds import (
     stream_words,
     validate_seed,
 )
-from .filtering import (
-    FixedGeneFilter, validate_gep_filtering_method, validate_metadata,
-    validate_metadata_for_cached_refilter, write_metadata,
-)
-# from .nneighbors_shared_memory import parallel_sample_with_nearest_neighbors
+from .filtering import FixedGeneFilter, validate_gep_filtering_method
 
 
 def get_cell_type_used(cell_type2subtype: Dict[str, List[str]], output_types: list[str] = None) -> Tuple[List[str], List[str],]:
@@ -414,6 +430,13 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         self._logged_total_rna_coefficients = set()
         self._logged_pca_model_loads = set()
         self._logged_pca_variance = set()
+
+    @property
+    def generated_bulk_gep_staging_fp(self) -> Path:
+        return resolve_expression_staging_path(self.generated_bulk_gep_csv_fp)
+
+    def _expression_intermediate_fp(self) -> Path:
+        return resolve_active_expression_path(self.generated_bulk_gep_csv_fp)
 
     @staticmethod
     def _estimate_sct_matrix_bytes(reader: ReadH5AD) -> int:
@@ -786,8 +809,8 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             })
             self.serial_sampling_seed_metadata = resolve_dataset_seed(
                 seed_path, config.mixed_serial_seed, settings,
-                [self.generated_bulk_gep_csv_fp, self.generated_cell_fraction_fp,
-                 self.sampled_sc_cell_id_file_path],
+                [self.generated_bulk_gep_staging_fp, self.generated_bulk_gep_csv_fp,
+                 self.generated_cell_fraction_fp, self.sampled_sc_cell_id_file_path],
             )
             logger.info(
                 "Serial Mixed sampling seed: %s (%s), metadata: %s",
@@ -1072,292 +1095,24 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             self._save_filtering_metadata()
 
     def _prepare_filtering_artifacts(self, config, *, persist_filtering_metadata=True):
-        space = self.filtering_space
-        cached_refilter_identity_reuse = False
-        self._cached_refilter_identity_reuse = False
-        self._cached_refilter_source_filtering_identity = None
-        generation = {
-            item.name: getattr(config, item.name)
-            for item in fields(config)
-            if item.name not in (
-                "filtering_space", "log_file_path", "n_threads", "show_filtering_info",
-                "mixed_candidate_workers", "mixed_candidate_seed", "mixed_serial_seed",
-                "allow_cached_post_gep_refilter",
-            )
-        }
-        if getattr(self, "serial_sampling_seed_metadata", None) is not None:
-            generation["serial_sampling"] = {
-                "version": self.serial_sampling_seed_metadata["version"],
-                "seed": self.serial_sampling_seed_metadata["seed"],
-            }
-        if config.max_samples_per_cancer_type is None:
-            generation.pop("max_samples_per_cancer_type")
-        else:
-            generation["capped_scheduling"] = "cancer-type-waves-v1"
-        if config.sampling_method_prop == "dirichlet":
-            generation["dirichlet_alpha_filtering_ref_types"] = (
-                list(config.filtering_ref_types)
-                if config.filtering and config.filtering_ref_types else None
-            )
-            if config.pred_cell_prop_file_path is not None:
-                prediction_hash = hashlib.sha256()
-                with Path(config.pred_cell_prop_file_path).open("rb") as handle:
-                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                        prediction_hash.update(chunk)
-                generation["dirichlet_prediction_file_sha256"] = (
-                    prediction_hash.hexdigest()
-                )
-        if config.mixed_candidate_workers:
-            generation["parallel_candidates"] = {
-                "version": "parallel-candidates-v2",
-                "seed": config.mixed_candidate_seed,
-                "batch_size": _candidate_batch_size(config.n_samples, config.filtering),
-            }
-        sct_file = Path(self.sct_dataset_file_path)
-        generation.update(
-            sct_file=str(sct_file.resolve()),
-            sct_size=sct_file.stat().st_size,
-            sct_mtime_ns=sct_file.stat().st_mtime_ns,
-            cell_type2subtype=self.cell_fraction_type2subtype,
-            total_rna_coefficient=self.total_rna_coefficient,
+        prepare_filtering_artifacts(
+            self,
+            config,
+            candidate_batch_size_fn=_candidate_batch_size,
+            persist_filtering_metadata=persist_filtering_metadata,
         )
-        space.identity["generation"] = json.loads(json.dumps(generation, default=str))
-        self.filtering_metadata_path = space.result_dir / "filtering_metadata.json"
-        artifacts = [
-            self.generated_bulk_gep_fp, self.generated_bulk_gep_csv_fp,
-            self.generated_cell_fraction_fp, self.sampled_sc_cell_id_file_path,
-            self.ref_neighbor_counter_fp, *space.additional_artifacts,
-        ]
-        result_artifacts = (
-            [
-                path for path in space.result_dir.iterdir()
-                if not (path.is_dir() and path.name.startswith("simutme-candidates-"))
-            ]
-            if space.result_dir.exists() else []
-        )
-        if any(path.exists() for path in artifacts) or result_artifacts:
-            try:
-                metadata = validate_metadata(self.filtering_metadata_path, space.identity)
-            except ValueError:
-                if not self.generated_bulk_gep_fp.is_file():
-                    raise
-                metadata, cached_refilter_identity_reuse = (
-                    validate_metadata_for_cached_refilter(
-                        self.filtering_metadata_path,
-                        space.identity,
-                        allow_generation_difference=(
-                            config.allow_cached_post_gep_refilter
-                        ),
-                    )
-                )
-                if not cached_refilter_identity_reuse:
-                    raise
-                self._cached_refilter_source_filtering_identity = json.loads(
-                    json.dumps(metadata["identity"])
-                )
-                logger.info(
-                    "Reusing accepted Mixed H5AD for post-GEP refilter; generation "
-                    "identity is provenance, while filtering and fixed-gene identities match."
-                )
-            space.restore_stats(metadata.get("stats", {}))
-            for key, value in metadata.get("generator_stats", {}).items():
-                setattr(self, key, value)
-            intermediate = [
-                self.generated_bulk_gep_csv_fp, self.generated_cell_fraction_fp,
-                self.sampled_sc_cell_id_file_path,
-            ]
-            if not self.generated_bulk_gep_fp.exists() and any(p.exists() for p in intermediate):
-                if not all(p.exists() for p in intermediate):
-                    raise ValueError(
-                        "Intermediate generation files are incomplete. Use a new dataset name/output location."
-                    )
-            if self.generated_bulk_gep_csv_fp.exists():
-                columns = pd.read_csv(self.generated_bulk_gep_csv_fp, nrows=0, index_col=0).columns.tolist()
-                if columns != space.genes:
-                    raise ValueError("Intermediate gene order differs from G. Use a new output location.")
-            if self.generated_bulk_gep_fp.exists():
-                reader = ReadH5AD(self.generated_bulk_gep_fp, backed="r")
-                try:
-                    if reader.get_h5ad().var_names.tolist() != space.genes:
-                        raise ValueError("Accepted artifact gene order differs from G. Use a new output location.")
-                    if not self.generated_cell_fraction_fp.exists():
-                        raise ValueError("Accepted artifact has no cell fractions. Use a new output location.")
-                    fractions = pd.read_csv(self.generated_cell_fraction_fp, index_col=0)
-                    if len(fractions) != config.n_samples:
-                        raise ValueError(
-                            "Accepted artifact sample count differs from n_samples. "
-                            "Use a new output location."
-                        )
-                    accepted = reader.get_h5ad()
-                    if accepted.obs_names.tolist() != fractions.index.tolist():
-                        raise ValueError("Accepted artifact and cell-fraction sample IDs differ. Use a new output location.")
-                    if not set(fractions.columns).issubset(accepted.obs.columns):
-                        raise ValueError(
-                            "Accepted artifact is missing cell-fraction columns. "
-                            "Use a new output location."
-                        )
-                    if not np.allclose(
-                        accepted.obs.loc[:, fractions.columns].to_numpy(dtype=np.float64),
-                        fractions.to_numpy(dtype=np.float64),
-                        rtol=1e-6,
-                        atol=1e-8,
-                    ):
-                        raise ValueError(
-                            "Accepted artifact cell fractions differ from the fraction file. "
-                            "Use a new output location."
-                        )
-                finally:
-                    reader.get_h5ad().file.close()
-            for artifact in space.additional_artifacts:
-                if artifact.exists():
-                    validate_metadata(artifact.with_suffix(".metadata.json"), space.identity)
-        space.validate_model()
-        space.persist_genes()
-        if space.pca is not None:
-            self.gep_filtering_pca_target = space.pca.n_components
-            self.gep_filtering_n_pcs = int(space.pca.n_components_)
-        self._cached_refilter_identity_reuse = cached_refilter_identity_reuse
-        if cached_refilter_identity_reuse:
-            logger.info(
-                "Preserving original filtering_metadata.json as generation provenance."
-            )
-        elif persist_filtering_metadata:
-            self._save_filtering_metadata()
 
     def _save_filtering_metadata(self):
-        generator_stats = {
-            key: getattr(self, key)
-            for key in (
-                "gep_filtering_input_n_samples", "gep_filtering_kept_n_samples",
-                "gep_filtering_input_n_samples_by_cancer_type",
-                "gep_filtering_kept_n_samples_by_cancer_type",
-                "gep_filtering_acceptance_rate_by_cancer_type",
-                "gep_filtering_removed_n_samples", "gep_filtering_pca_target",
-                "gep_filtering_n_pcs", "gep_filtering_n_pcs_min",
-                "gep_filtering_n_pcs_max", "gep_filtering_subgroup_pca_batches",
-            )
-        }
-        if self.max_samples_per_cancer_type is not None:
-            generator_stats.update(
-                gep_retained_n_samples_by_cancer_type=self.gep_retained_n_samples_by_cancer_type,
-                gep_discarded_by_cancer_type_limit=self.gep_discarded_by_cancer_type_limit,
-                gep_discarded_by_total_target=self.gep_discarded_by_total_target,
-                capped_parallel_wave=self.capped_parallel_wave,
-                capped_serial_next_batch=self.capped_serial_next_batch,
-            )
-        extra = {}
-        if getattr(self, "parallel_worker_count", 0):
-            extra["parallel_execution"] = {"workers": self.parallel_worker_count}
-        write_metadata(
-            self.filtering_metadata_path, self.filtering_space.identity,
-            stats=self.filtering_space.stats(), generator_stats=generator_stats, **extra,
-        )
+        save_filtering_metadata(self)
 
     def _parallel_output_sizes(self):
-        paths = (
-            self.generated_bulk_gep_csv_fp,
-            self.generated_cell_fraction_fp,
-            self.sampled_sc_cell_id_file_path,
-        )
-        return {path.name: path.stat().st_size if path.exists() else None for path in paths}
+        return parallel_output_sizes(self)
 
     def _validate_parallel_checkpoint(self):
-        checkpoint_path = self.filtering_space.result_dir / "parallel_candidate_checkpoint.json"
-        self._parallel_checkpoint = None
-        if not checkpoint_path.exists():
-            if any(value is not None for value in self._parallel_output_sizes().values()):
-                raise ValueError(
-                    "Parallel checkpoint is missing for existing intermediate files. "
-                    "Use a new dataset name/output location."
-                )
-            return
-        try:
-            checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            metadata_path = self.filtering_space.result_dir / "filtering_metadata.json"
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-            if (checkpoint["output_sizes"] != self._parallel_output_sizes()
-                    or checkpoint["stats"] != metadata["stats"]
-                    or checkpoint["generator_stats"] != metadata["generator_stats"]):
-                raise ValueError("checkpoint and intermediate files differ")
-            if (not isinstance(checkpoint["next_batch"], int)
-                    or checkpoint["next_batch"] < 0
-                    or not isinstance(checkpoint["accepted"], int)
-                    or checkpoint["accepted"] < 0):
-                raise ValueError("invalid checkpoint counters")
-            if self.max_samples_per_cancer_type is not None:
-                stats = checkpoint["generator_stats"]
-                counts = stats["gep_retained_n_samples_by_cancer_type"]
-                if (
-                    not isinstance(counts, dict)
-                    or set(counts) != set(self.filtering_space.reference_cancer_type_groups)
-                    or any(
-                        isinstance(value, bool) or not isinstance(value, int)
-                        or value < 0 or value > self.max_samples_per_cancer_type
-                        for value in counts.values()
-                    )
-                    or sum(counts.values()) != checkpoint["accepted"]
-                ):
-                    raise ValueError("invalid retained cancer-type counts")
-                wave = stats["capped_parallel_wave"]
-                if wave is None and checkpoint["next_batch"]:
-                    raise ValueError("missing capped scheduling wave")
-                if wave is not None and (
-                    not isinstance(wave, dict)
-                    or not isinstance(wave.get("start"), int)
-                    or not isinstance(wave.get("end"), int)
-                    or not wave["start"] <= checkpoint["next_batch"] <= wave["end"]
-                    or not isinstance(wave.get("types"), list)
-                    or not wave["types"]
-                    or not set(wave["types"]).issubset(counts)
-                ):
-                    raise ValueError("invalid capped scheduling wave")
-            if checkpoint["accepted"]:
-                expression_ids = pd.read_csv(
-                    self.generated_bulk_gep_csv_fp, usecols=[0], index_col=0,
-                ).index
-                fraction_ids = pd.read_csv(
-                    self.generated_cell_fraction_fp, usecols=[0], index_col=0,
-                ).index
-                selected_ids = pd.read_csv(
-                    self.sampled_sc_cell_id_file_path, usecols=[0], index_col=0,
-                ).index.unique()
-                if (len(fraction_ids) != checkpoint["accepted"]
-                        or not fraction_ids.is_unique
-                        or not expression_ids.equals(fraction_ids)
-                        or not selected_ids.equals(fraction_ids)):
-                    raise ValueError("checkpoint sample IDs differ")
-            elif any(value is not None for value in checkpoint["output_sizes"].values()):
-                raise ValueError("empty checkpoint has intermediate files")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise ValueError(
-                "Parallel checkpoint or intermediate files are inconsistent. "
-                "Preserve the files and use a new dataset name/output location."
-            ) from exc
-        self._parallel_checkpoint = checkpoint
+        validate_parallel_checkpoint(self)
 
     def _save_parallel_checkpoint(self):
-        metadata = json.loads(self.filtering_metadata_path.read_text(encoding="utf-8"))
-        checkpoint = {
-            "next_batch": self.n_round,
-            "accepted": self.generated_bulk_gep_counter,
-            "output_sizes": self._parallel_output_sizes(),
-            "stats": metadata["stats"],
-            "generator_stats": metadata["generator_stats"],
-        }
-        for path in (
-            self.generated_bulk_gep_csv_fp, self.generated_cell_fraction_fp,
-            self.sampled_sc_cell_id_file_path, self.filtering_metadata_path,
-        ):
-            if path.exists():
-                with path.open("rb") as handle:
-                    os.fsync(handle.fileno())
-        checkpoint_path = self.filtering_space.result_dir / "parallel_candidate_checkpoint.json"
-        temporary = checkpoint_path.with_suffix(".json.tmp")
-        with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(checkpoint, handle, indent=2, allow_nan=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        temporary.replace(checkpoint_path)
+        save_parallel_checkpoint(self)
 
     def _generate_parallel_candidates(self, config):
         from .parallel_candidates import run_parallel_candidates
@@ -1477,227 +1232,23 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
         return obs_df, gene_list, sc_dataset
 
-    def _filter_simulated_geps(self, simulated_gep, simulated_gep_bak, reference_file, ref_exp_type,
-                               filtering_method, sample_id_for_filtering, gene_list_in_sc_ds,
-                               high_corr_gene_list, filtering_by_gene_range, min_percentage_within_gene_range,
-                               gene_quantile_range, filtering_in_pca_space, pca_n_components, norm_ord, n_top,
-                               show_filtering_info):
-        """
-        Encapsulates all filtering logic (Marker Ratio, Distance, PCA, Gene Range).
-        Returns filtered TPM DataFrame or None.
-        """
-        exp_ref_df = None
-        exp_obj_ref = None
-
-        def _load_reference_df() -> pd.DataFrame:
-            reference_obj = ExpObj(exp_file=reference_file, exp_type=ref_exp_type)
-            reference_df = reference_obj.get_exp()
-            if sample_id_for_filtering:
-                filtered_ref_df = reference_df.loc[reference_df.index.isin(sample_id_for_filtering)]
-                if filtered_ref_df.empty:
-                    logger.warning(
-                        'No reference samples matched the requested filtering_ref_types; '
-                        'using the full reference cohort instead.'
-                    )
-                else:
-                    reference_df = filtered_ref_df
-            return reference_df
-
-        def _pca_input_matrix(df: pd.DataFrame, label: str) -> np.ndarray:
-            values = df.to_numpy(dtype=np.float64, copy=False)
-            if not np.isfinite(values).all():
-                raise ValueError(f'{label} contains non-finite values before PCA.')
-            return values
-
-        # 1. Pre-processing for filtering
-        if high_corr_gene_list is not None:
-            gene_list_in_sc_ds = high_corr_gene_list
-            simulated_gep = simulated_gep.loc[:, gene_list_in_sc_ds]
-            simulated_gep = non_log2cpm(simulated_gep)  # Ensure TPM
-
-        # Load Reference if needed
-        if self.m_gep_ref is None or filtering_method == 'marker_ratio':
-            exp_obj_ref = ExpObj(exp_file=reference_file, exp_type=ref_exp_type)
-            exp_ref_df = _load_reference_df()
-
-        # 2. Marker Ratio Filtering
-        if filtering_method == 'marker_ratio':
-            if self.marker_ratio_ref is None:
-                exp_obj_ref.cal_marker_gene_ratio(agg_methods={'CD4 T': 'max', 'B Cells': 'max'},
-                                                  cell_types=self.cell_type_used)
-                self.marker_ratio_ref = exp_obj_ref.get_marker_ratios()
-
-                # Dynamic neighbor adjustment
-                n_ref = self.marker_ratio_ref.shape[0]
-                if n_ref < self.n_samples:
-                    self.n_neighbors_each_ref = int(np.ceil(self.n_samples / max(1, n_ref - 1000)))
-                if not self.ref_neighbor_counter:
-                    self.ref_neighbor_counter = {i: 0 for i in self.marker_ratio_ref.index}
-                n_top = min(n_top, self.n_neighbors_each_ref)
-
-            simulated_gep = self._filter_gep_by_reference(simulated_gep, n_top=n_top)
-
-            # Adaptive Quantile Adjustment
-            if (simulated_gep is None) or (simulated_gep.shape[0] < 50):
-                increment = 0.001 if self.filtering_quantile_upper < 0.999 else 0.0001
-                self.filtering_quantile_upper += increment
-                qn1 = QueryNeighbors(df_file=self.marker_ratio_ref)
-                self.q_dis_nn_ref_upper = qn1.get_quantile_of_nn_distance(quantile=self.filtering_quantile_upper)
-                print(
-                    f'   > Adjusting filtering quantile to {self.filtering_quantile_upper:.4f} (Dist: {self.q_dis_nn_ref_upper:.4f})')
-
-        # 3. Gene Range Filtering
-        if filtering_by_gene_range and simulated_gep is not None:
-            if exp_ref_df is None:
-                exp_ref_df = _load_reference_df()
-            # if tcga_gene_info is None:
-            if gene_quantile_range is None:
-                quantile_range = [0.005, 0.5, 0.995]
-            else:
-                quantile_range = gene_quantile_range
-            q_col_name = ['q_' + str(int(q * 1000) / 10) for q in quantile_range]
-            tcga_gene_info = get_quantile(exp_ref_df, quantile_range=quantile_range,
-                                          col_name=q_col_name)
-            valid_gep_list = []
-            for inx, row in simulated_gep.iterrows():
-                valid = True
-                current_gene_list = \
-                    get_gene_list_filtered_by_quantile_range(bulk_exp=row, tcga_exp=exp_ref_df,
-                                                             tcga_gene_info=tcga_gene_info,
-                                                             quantile_range=quantile_range,
-                                                             q_col_name=q_col_name)
-                if len(current_gene_list) / exp_ref_df.shape[1] < min_percentage_within_gene_range:
-                    valid = False
-                valid_gep_list.append(valid)
-            if show_filtering_info:
-                logger.info(f'{np.sum(valid_gep_list)} were kept after filtering by gene range.')
-            simulated_gep = simulated_gep.loc[valid_gep_list, :].copy()
-
-        if simulated_gep is None or simulated_gep.empty:
-            return None
-
-            # 4. Distance / PCA Filtering
-        if (filtering_method in ['median_gep', 'mean_gep', 'linear_mmd']) and (simulated_gep is not None):
-
-            # PCA Transformation logic
-            if filtering_in_pca_space:
-                if exp_ref_df is None:
-                    exp_ref_df = _load_reference_df()
-                # ... (Load or Train PCA model, transform ref and simu GEPs) ...
-                # Note: This block in original code is complex. Ensure gene lists align perfectly.
-                # TODO, this gene list should be the same as the gene list in PCA model, not the gene list in sc_ds
-                pca_model_dir = os.path.dirname(os.path.dirname(reference_file))
-                pca_model_dir = os.path.join(pca_model_dir, f'pca_model_{pca_n_components}')
-                check_dir(pca_model_dir)
-                pca_model_path = os.path.join(pca_model_dir, 'tcga_pca_model_for_gep_filtering.pkl')
-                gene_list_in_pca_file_path = os.path.join(pca_model_dir, 'gene_list_for_pca.csv')
-                if os.path.exists(pca_model_path) and os.path.exists(gene_list_in_pca_file_path):
-                    with warnings.catch_warnings(record=True) as caught_warnings:
-                        warnings.simplefilter('always', InconsistentVersionWarning)
-                        pca_model = load(pca_model_path)
-                    version_warning = any(
-                        issubclass(current_warning.category, InconsistentVersionWarning)
-                        for current_warning in caught_warnings
-                    )
-                    if version_warning:
-                        logger.warning(
-                            'Stored PCA model %s was created with a different scikit-learn version; '
-                            'retraining it with the current environment.',
-                            pca_model_path,
-                        )
-                        pca_model = None
-                    else:
-                        gene_list_in_pca = pd.read_csv(gene_list_in_pca_file_path,
-                                                       index_col='0').index.to_list()
-                        self._maybe_log_pca_model_loaded(
-                            pca_model_path=pca_model_path,
-                            gene_list_in_pca_file_path=gene_list_in_pca_file_path,
-                            n_genes=len(gene_list_in_pca),
-                        )
-                        # align reference GEPs with the gene list in the PCA model
-                        exp_obj_ref = ReadExp(exp_file=exp_ref_df, exp_type=ref_exp_type)
-                        exp_obj_ref.align_with_gene_list(gene_list=gene_list_in_pca, fill_not_exist=True)
-                        exp_ref_df = exp_obj_ref.get_exp()  # TPM
-                else:
-                    pca_model = None
-
-                if pca_model is None:
-                    pca_model = PCA(n_components=pca_n_components, random_state=42)
-                    # using the intersection of gene list in sc_ds and gene list in TCGA
-                    gene_list_in_pca = list(set(gene_list_in_sc_ds) & set(exp_ref_df.columns))
-                    exp_ref_df = exp_ref_df.loc[:, gene_list_in_pca].copy()
-                    if exp_ref_df.shape[0] == 0:
-                        raise ValueError(
-                            'Reference expression matrix is empty after filtering and cannot be used for PCA.'
-                        )
-                    exp_ref_df = non_log2cpm(exp_ref_df)  # TPM
-                    exp_ref_df_log = log2_transform(exp_ref_df)  # using log2(TPM+1) for PCA
-                    with warnings.catch_warnings():
-                        warnings.simplefilter('error', RuntimeWarning)
-                        pca_model.fit(_pca_input_matrix(exp_ref_df_log, 'Reference expression matrix'))
-                    dump(pca_model, pca_model_path)
-                    # save the gene list for PCA
-                    pd.DataFrame(gene_list_in_pca).to_csv(gene_list_in_pca_file_path)
-                self.gep_filtering_pca_target = pca_model.n_components
-                self.gep_filtering_n_pcs = int(pca_model.n_components_)
-                if exp_ref_df.shape[0] == 0:
-                    raise ValueError('Reference expression matrix is empty after filtering and cannot be used for PCA.')
-                assert np.all(exp_ref_df.columns == gene_list_in_pca)
-                exp_ref_df = log2_transform(exp_ref_df)
-                exp_ref_df = safe_pca_transform(pca_model, exp_ref_df, label='Reference expression matrix')
-                exp_ref_df = pd.DataFrame(exp_ref_df, index=range(exp_ref_df.shape[0]),
-                                          columns=range(exp_ref_df.shape[1]))
-                if not os.path.exists(os.path.join(pca_model_dir, 'tcga_pca_ref.csv')):
-                    exp_ref_df.to_csv(os.path.join(pca_model_dir, 'tcga_pca_ref.csv'))
-                cumsum = np.cumsum(pca_model.explained_variance_ratio_)
-                d = len(cumsum)
-                self._maybe_log_pca_variance_summary(
-                    pca_model_path=pca_model_path,
-                    n_components=d,
-                    explained_variance_pct=float(cumsum.max() * 100),
-                )
-                # exp_ref_df = exp_ref_df.iloc[:, :d].copy()
-                # align simulated GEP with the gene list in the PCA model
-                simulated_gep_obj = ReadExp(exp_file=simulated_gep, exp_type='TPM')
-                simulated_gep_obj.align_with_gene_list(gene_list=gene_list_in_pca, fill_not_exist=True)
-                simulated_gep = simulated_gep_obj.get_exp()  # TPM
-                assert np.all(simulated_gep.columns == gene_list_in_pca)
-                simulated_gep = log2_transform(simulated_gep)
-                surviving_sample_ids = simulated_gep.index.copy()
-                simulated_gep = safe_pca_transform(pca_model, simulated_gep, label='Simulated expression matrix')
-                simulated_gep = pd.DataFrame(simulated_gep, index=surviving_sample_ids,
-                                             columns=range(simulated_gep.shape[1]))
-                # simulated_gep = simulated_gep.iloc[:, :d].copy()
-            assert np.all(exp_ref_df.columns == simulated_gep.columns)
-
-                # Calculate Distances
-            if self.m_gep_ref is None:
-                if 'mean_gep' in filtering_method or 'linear_mmd' in filtering_method:
-                    self.m_gep_ref = exp_ref_df.mean(axis=0).values.reshape(1, -1)
-                else:
-                    self.m_gep_ref = exp_ref_df.median(axis=0).values.reshape(1, -1)
-
-                dist_ref = np.linalg.norm(exp_ref_df - self.m_gep_ref, ord=norm_ord, axis=1)
-                if 'linear_mmd' in filtering_method: dist_ref = dist_ref ** 2
-
-                self.q_dis_nn_ref_upper = np.quantile(dist_ref, self.filtering_quantile_upper)
-                if self.filtering_quantile_lower is not None:
-                    self.q_dis_nn_ref_lower = np.quantile(dist_ref, self.filtering_quantile_lower)
-
-            # Filter Simulation
-            dis_simu = np.linalg.norm(simulated_gep.values - self.m_gep_ref, ord=norm_ord, axis=1)
-            if 'linear_mmd' in filtering_method: dis_simu = dis_simu ** 2
-
-            mask = dis_simu <= self.q_dis_nn_ref_upper
-            if self.filtering_quantile_lower is not None:
-                mask &= (dis_simu >= self.q_dis_nn_ref_lower)
-
-            simulated_gep = simulated_gep.loc[mask]
-
-        # Return the original full-gene TPMs for the surviving samples
-        if simulated_gep is not None and not simulated_gep.empty:
-            return simulated_gep_bak.loc[simulated_gep.index].copy()
-        return None
+    def _filter_simulated_geps(
+        self, simulated_gep, simulated_gep_bak, reference_file, ref_exp_type,
+        filtering_method, sample_id_for_filtering, gene_list_in_sc_ds,
+        high_corr_gene_list, filtering_by_gene_range, min_percentage_within_gene_range,
+        gene_quantile_range, filtering_in_pca_space, pca_n_components, norm_ord, n_top,
+        show_filtering_info,
+    ):
+        return filter_simulated_geps(
+            self, simulated_gep, simulated_gep_bak, reference_file, ref_exp_type,
+            filtering_method, sample_id_for_filtering, gene_list_in_sc_ds,
+            high_corr_gene_list, filtering_by_gene_range, min_percentage_within_gene_range,
+            gene_quantile_range, filtering_in_pca_space, pca_n_components, norm_ord, n_top,
+            show_filtering_info,
+            exp_obj_cls=ExpObj,
+            pca_transform_fn=safe_pca_transform,
+            quantile_filter_fn=get_gene_list_filtered_by_quantile_range,
+        )
 
     def _sc_sampling(
             self,
@@ -1751,176 +1302,24 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
         return sampled_cell_ids
 
-    def _map_cell_id2exp(self, selected_cell_id: pd.DataFrame, sc_dataset: str = DatasetType.MERGED_SC,
-                         simu_method: str = SimuMethod.AVERAGE, cell_frac: pd.DataFrame = None,
-                         gep_type='MCT', add_noise: bool = False, noise_params: tuple = (),
-                         noise_rng=None, sct_noise_seeds=None) -> pd.DataFrame:
-        """
-        Aggregates single-cell expression to bulk.
-        """
-        # Select source dataframe
-        lazy_sct_reader = None
-        if sc_dataset == DatasetType.SCT:
-            sc_ds_df = self.sct_dataset_df
-            lazy_sct_reader = self.sct_dataset_reader
-        elif sc_dataset == DatasetType.MERGED_SC:
-            sc_ds_df = self.merged_sc_dataset_df
-        else:
-            sc_ds_df = self.generated_sc_dataset_df
-
-        def _get_expression_rows(cell_ids: List[str]) -> pd.DataFrame:
-            if sc_ds_df is not None:
-                return sc_ds_df.loc[cell_ids, :].copy()
-            if lazy_sct_reader is not None:
-                return lazy_sct_reader.get_rows_df(cell_ids, convert_to_tpm=True)
-            raise RuntimeError('Single-cell expression data is not loaded.')
-
-        simulated_exp = {}
-
-        if gep_type == 'SCT':
-            min_n_cell = 0 if "n_base_requested" in selected_cell_id else 1
-            selected_cell_id = selected_cell_id.loc[
-                selected_cell_id['n_cell'] > min_n_cell, :
-            ].copy()
-            # n_non_zero = 1000
-            n_genes = sc_ds_df.shape[1]
-            for cell_type, group in selected_cell_id.groupby('cell_type'):
-                for sample_id, row in group.iterrows():
-                    cell_ids = row['selected_cell_id'].split(';')
-                    current_gene_exp = _get_expression_rows(cell_ids).mean(axis=0)
-                    if simu_method == 'random_replacement':
-                        # long_tail_noise_non_zero = np.random.random(n_non_zero) * 2
-                        # n_zero = np.random.randint(n_non_zero/10, n_non_zero)
-                        # long_tail_noise = np.append(long_tail_noise_non_zero, np.zeros(n_zero))
-                        random = (
-                            np.random if sct_noise_seeds is None
-                            else np.random.RandomState(sct_noise_seeds[str(sample_id)])
-                        )
-                        long_tail_noise = random.random(size=n_genes)
-                        # replace the values < 1 with random selected values
-                        mask = (current_gene_exp < 1).values.astype(int)
-                        current_gene_exp = current_gene_exp + long_tail_noise * mask
-                    simulated_exp[sample_id] = pd.Series(current_gene_exp.values, index=current_gene_exp.index)
-        else:
-            # Logic for Multi Cell Type (Bulk) generation
-            assert simu_method == 'mul', 'Only support matrix multiplication for generating MCT'
-            subtype2cell_type = {i: k for k, v in self.cell_type2subtype.items() for i in v}
-            # Optimization: Pre-calculate RNA coefficients if needed
-            ct2rna_coefficient = {ct: 1.0 for ct in selected_cell_id['cell_type'].unique()}
-            if self.total_rna_coefficient:
-                # Consider the total RNA amount of each cell type
-                all_cell_types = selected_cell_id['cell_type'].unique()
-                for cell_type in all_cell_types:
-                    if cell_type in self.total_rna_coefficient:
-                        ct2rna_coefficient[cell_type] = self.total_rna_coefficient[cell_type]
-                    elif (cell_type in subtype2cell_type) and \
-                            (subtype2cell_type[cell_type] in self.total_rna_coefficient):
-                        ct2rna_coefficient[cell_type] = self.total_rna_coefficient[subtype2cell_type[cell_type]]
-                    else:
-                        ct2rna_coefficient[cell_type] = 1.0
-                self._maybe_log_total_rna_coefficients(ct2rna_coefficient)
-
-            single_row_ids = not selected_cell_id['selected_cell_id'].astype(str).str.contains(';', regex=False).any()
-            if sc_ds_df is not None and sc_ds_df.index.is_unique and single_row_ids:
-                noise_options = {} if noise_rng is None else {"noise_rng": noise_rng}
-                simulated_exp_df = self._aggregate_eager_bulk(
-                    selected_cell_id, cell_frac, sc_ds_df, ct2rna_coefficient,
-                    add_noise, noise_params, **noise_options,
-                )
-                return non_log2cpm(simulated_exp_df, sum_exp=1e6).round(3)
-            if lazy_sct_reader is not None and single_row_ids:
-                noise_options = {} if noise_rng is None else {"noise_rng": noise_rng}
-                simulated_exp = self._aggregate_lazy_sct_bulk(
-                    selected_cell_id=selected_cell_id,
-                    cell_frac=cell_frac,
-                    ct2rna_coefficient=ct2rna_coefficient,
-                    add_noise=add_noise,
-                    noise_params=noise_params,
-                    **noise_options,
-                )
-            else:
-                # Group by sample to perform aggregation
-                for sample_id, group in selected_cell_id.groupby(level=0):
-                    cell_ids = group['selected_cell_id'].to_list()
-
-                    # Extract expression for these cells
-                    current_merged = _get_expression_rows(cell_ids)
-
-                    # Perform aggregation in float64 to avoid overflow when large TPM
-                    # values are combined with RNA scaling coefficients.
-                    expression_matrix = current_merged.to_numpy(dtype=np.float64, copy=True)
-
-                    # Align cell types
-                    _cell_types = group['cell_type'].to_list()
-                    current_cell_frac = cell_frac.loc[sample_id, _cell_types].to_numpy(dtype=np.float64).reshape(-1, 1)
-
-                    if not np.isfinite(expression_matrix).all():
-                        raise ValueError(
-                            f'Encountered non-finite single-cell expression values for sample "{sample_id}" '
-                            'before aggregation.'
-                        )
-                    if not np.isfinite(current_cell_frac).all():
-                        raise ValueError(
-                            f'Encountered non-finite cell fractions for sample "{sample_id}" before aggregation.'
-                        )
-
-                    if self.total_rna_coefficient:
-                        rna_coeffs = np.array(
-                            [ct2rna_coefficient.get(ct, 1.0) for ct in _cell_types],
-                            dtype=np.float64,
-                        ).reshape(-1, 1)
-                        expression_matrix *= rna_coeffs
-
-                    # Weighted sum
-                    # Broadcasting the cell fractions across rows is equivalent to
-                    # expression_matrix.T @ current_cell_frac, but avoids backend-specific
-                    # matmul floating-point warnings seen in some environments.
-                    with np.errstate(over='raise', invalid='raise'):
-                        try:
-                            matrix_mul = np.sum(
-                                expression_matrix * current_cell_frac,
-                                axis=0,
-                                dtype=np.float64,
-                            ).reshape(-1, 1)
-                        except FloatingPointError as exc:
-                            raise ValueError(
-                                f'Failed to aggregate expression for sample "{sample_id}" because the '
-                                'expression matrix contains extreme or non-finite values.'
-                            ) from exc
-
-                    if not np.isfinite(matrix_mul).all():
-                        raise ValueError(
-                            f'Encountered non-finite aggregated expression for sample "{sample_id}". '
-                            'Please check the single-cell expression scale and total_rna_coefficient values.'
-                        )
-
-                    if self.total_rna_coefficient:
-                        # Normalize to TPM (1e6)
-                        total_expression = float(np.sum(matrix_mul, dtype=np.float64))
-                        if not np.isfinite(total_expression) or total_expression <= 0:
-                            raise ValueError(
-                                f'Invalid total expression ({total_expression}) for sample "{sample_id}" '
-                                'after RNA coefficient weighting.'
-                            )
-                        matrix_mul = matrix_mul / total_expression * 1e6
-
-                    simulated_exp[sample_id] = pd.Series(matrix_mul.flatten(), index=current_merged.columns)
-
-                    # Add Noise
-                    if add_noise:
-                        noise_options = {} if noise_rng is None else {"random_state": noise_rng}
-                        noise = self._sample_noise(
-                            n_samples=len(simulated_exp[sample_id]),
-                            f=noise_params[0], **noise_options,
-                        )
-                        if noise.sum() > noise_params[1]:
-                            noise = noise / np.sum(noise) * noise_params[1]
-                        simulated_exp[sample_id] += noise
-
-        simulated_exp_df = pd.DataFrame.from_dict(simulated_exp, orient='index')
-        # Ensure TPM format (if not already)
-        simulated_exp_df = non_log2cpm(simulated_exp_df, sum_exp=1e6)
-        return simulated_exp_df.round(3)
+    def _map_cell_id2exp(
+        self, selected_cell_id: pd.DataFrame, sc_dataset: str = DatasetType.MERGED_SC,
+        simu_method: str = SimuMethod.AVERAGE, cell_frac: pd.DataFrame = None,
+        gep_type="MCT", add_noise: bool = False, noise_params: tuple = (),
+        noise_rng=None, sct_noise_seeds=None,
+    ) -> pd.DataFrame:
+        return map_cell_ids_to_expression(
+            self,
+            selected_cell_id=selected_cell_id,
+            sc_dataset=sc_dataset,
+            simu_method=simu_method,
+            cell_frac=cell_frac,
+            gep_type=gep_type,
+            add_noise=add_noise,
+            noise_params=noise_params,
+            noise_rng=noise_rng,
+            sct_noise_seeds=sct_noise_seeds,
+        )
 
     @staticmethod
     def _lazy_sct_chunk_size() -> int:
@@ -1930,66 +1329,17 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         self, selected_cell_id, cell_frac, source, coefficients,
         add_noise=False, noise_params=(), noise_rng=None,
     ):
-        """Gather bounded chunks once, preserving legacy sample/reduction order."""
-        groups = selected_cell_id.groupby(level=0).indices
-        sample_ids = list(groups)
-        if not sample_ids:
-            return pd.DataFrame(index=sample_ids, columns=source.columns, dtype=np.float64)
-        positions = np.concatenate(list(groups.values()))
-        tasks = selected_cell_id.iloc[positions]
-        source_rows = source.index.get_indexer(tasks['selected_cell_id'])
-        fraction_rows = cell_frac.index.get_indexer(tasks.index)
-        fraction_columns = cell_frac.columns.get_indexer(tasks['cell_type'])
-        if (source_rows < 0).any():
-            raise ValueError('Selected cell IDs are absent from the expression reference.')
-        if (fraction_rows < 0).any() or (fraction_columns < 0).any():
-            raise ValueError('Selected sample IDs or cell types are absent from cell fractions.')
-        fractions = cell_frac.to_numpy(dtype=np.float64)[fraction_rows, fraction_columns]
-        rna = np.array([coefficients[ct] for ct in tasks['cell_type']], dtype=np.float64)
-        if not np.isfinite(fractions).all() or not np.isfinite(rna).all():
-            raise ValueError('Encountered non-finite aggregation weights.')
-        offsets = np.concatenate(([0], np.cumsum([len(group) for group in groups.values()])))
-        n_genes = source.shape[1]
-        # Allow two float64 expression temporaries within a 64 MiB budget.
-        max_rows = max(1, (64 * 1024 ** 2) // max(1, n_genes * 8 * 2))
-        output = np.empty((len(sample_ids), n_genes), dtype=np.float64)
-        first = 0
-        while first < len(sample_ids):
-            last = first + 1
-            while last < len(sample_ids) and offsets[last + 1] - offsets[first] <= max_rows:
-                last += 1
-            start, stop = offsets[first], offsets[last]
-            expression = source.iloc[source_rows[start:stop]].to_numpy(dtype=np.float64, copy=True)
-            if not np.isfinite(expression).all():
-                raise ValueError('Encountered non-finite single-cell expression before aggregation.')
-            with np.errstate(over='raise', invalid='raise'):
-                try:
-                    if self.total_rna_coefficient:
-                        expression *= rna[start:stop, None]
-                    expression *= fractions[start:stop, None]
-                    for sample in range(first, last):
-                        lo, hi = offsets[sample:sample + 2] - start
-                        values = expression[lo:hi].sum(axis=0, dtype=np.float64)
-                        if self.total_rna_coefficient:
-                            total = values.sum(dtype=np.float64)
-                            if not np.isfinite(total) or total <= 0:
-                                raise ValueError('Invalid total expression after RNA coefficient weighting.')
-                            values = values / total * 1e6
-                        if add_noise:
-                            noise_options = {} if noise_rng is None else {"random_state": noise_rng}
-                            noise = self._sample_noise(
-                                n_samples=n_genes, f=noise_params[0], **noise_options
-                            )
-                            if noise.sum() > noise_params[1]:
-                                noise = noise / noise.sum() * noise_params[1]
-                            values += noise
-                        output[sample] = values
-                except FloatingPointError as exc:
-                    raise ValueError('Failed to aggregate extreme or non-finite expression values.') from exc
-            first = last
-        if not np.isfinite(output).all():
-            raise ValueError('Encountered non-finite aggregated expression.')
-        return pd.DataFrame(output, index=sample_ids, columns=source.columns)
+        return aggregate_eager_bulk(
+            selected_cell_id=selected_cell_id,
+            cell_frac=cell_frac,
+            source=source,
+            coefficients=coefficients,
+            has_total_rna_coefficient=bool(self.total_rna_coefficient),
+            add_noise=add_noise,
+            noise_params=noise_params,
+            noise_rng=noise_rng,
+            sample_noise_fn=self._sample_noise,
+        )
 
     def _aggregate_lazy_sct_bulk(
         self,
@@ -2000,67 +1350,17 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         noise_params: tuple = (),
         noise_rng=None,
     ) -> Dict[str, pd.Series]:
-        if self.sct_dataset_reader is None:
-            raise RuntimeError('Lazy SCT reader is not available for aggregation.')
-
-        chunk_size = self._lazy_sct_chunk_size()
-        sample_order = list(dict.fromkeys(selected_cell_id.index.to_list()))
-        sample_accumulators: Dict[str, np.ndarray] = {sample_id: None for sample_id in sample_order}
-        gene_index = None
-
-        for start in range(0, len(selected_cell_id), chunk_size):
-            chunk_meta = selected_cell_id.iloc[start:start + chunk_size].copy()
-            chunk_ids = chunk_meta['selected_cell_id'].astype(str).to_list()
-            chunk_df = self.sct_dataset_reader.get_rows_df(chunk_ids, convert_to_tpm=True)
-            if gene_index is None:
-                gene_index = chunk_df.columns
-
-            expression_matrix = chunk_df.to_numpy(dtype=np.float64, copy=False)
-            if not np.isfinite(expression_matrix).all():
-                raise ValueError('Encountered non-finite lazy SCT expression values before aggregation.')
-
-            chunk_sample_ids = chunk_meta.index.to_list()
-            chunk_cell_types = chunk_meta['cell_type'].to_list()
-            weights = np.array(
-                [
-                    float(cell_frac.loc[sample_id, cell_type]) * float(ct2rna_coefficient.get(cell_type, 1.0))
-                    for sample_id, cell_type in zip(chunk_sample_ids, chunk_cell_types)
-                ],
-                dtype=np.float64,
-            )
-            if not np.isfinite(weights).all():
-                raise ValueError('Encountered non-finite lazy SCT aggregation weights.')
-
-            weighted_expression = expression_matrix * weights.reshape(-1, 1)
-            chunk_sample_index = pd.Index(chunk_sample_ids)
-            for sample_id in chunk_sample_index.unique():
-                sample_values = np.sum(
-                    weighted_expression[chunk_sample_index == sample_id],
-                    axis=0,
-                    dtype=np.float64,
-                )
-                if sample_accumulators[sample_id] is None:
-                    sample_accumulators[sample_id] = sample_values
-                else:
-                    sample_accumulators[sample_id] += sample_values
-
-        simulated_exp: Dict[str, pd.Series] = {}
-        for sample_id in sample_order:
-            aggregated = sample_accumulators[sample_id]
-            if aggregated is None or not np.isfinite(aggregated).all():
-                raise ValueError(f'Encountered invalid lazy SCT aggregated expression for sample "{sample_id}".')
-            current_series = pd.Series(aggregated, index=gene_index)
-            if add_noise:
-                noise_options = {} if noise_rng is None else {"random_state": noise_rng}
-                noise = self._sample_noise(
-                    n_samples=len(current_series), f=noise_params[0], **noise_options
-                )
-                if noise.sum() > noise_params[1]:
-                    noise = noise / np.sum(noise) * noise_params[1]
-                current_series = current_series + noise
-            simulated_exp[sample_id] = current_series
-
-        return simulated_exp
+        return aggregate_lazy_sct_bulk(
+            sct_dataset_reader=self.sct_dataset_reader,
+            selected_cell_id=selected_cell_id,
+            cell_frac=cell_frac,
+            ct2rna_coefficient=ct2rna_coefficient,
+            chunk_size=self._lazy_sct_chunk_size(),
+            add_noise=add_noise,
+            noise_params=noise_params,
+            noise_rng=noise_rng,
+            sample_noise_fn=self._sample_noise,
+        )
 
     def _finalize_generation(self, sampling_method, filtering_method, log_file_path):
         """Prints summary and creates final h5ad."""
@@ -2068,7 +1368,7 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         print(msg)
 
         data_info = f'Simulated {self.generated_bulk_gep_counter} bulk GEPs by {sampling_method}, log2(TPM+1)'
-        create_h5ad_dataset(simulated_bulk_exp_file_path=self.generated_bulk_gep_csv_fp,
+        create_h5ad_dataset(simulated_bulk_exp_file_path=self._expression_intermediate_fp(),
                             cell_fraction_file_path=self.generated_cell_fraction_fp,
                             dataset_info=data_info,
                             result_file_path=self.generated_bulk_gep_fp)
@@ -2105,8 +1405,9 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
     @staticmethod
     def _sample_noise(miu=0, s=566.1, f=0.25, n_samples=10000, random_state=None) -> np.ndarray:
         """Generate log-normal noise."""
-        sigma = f * np.log2(s)
-        return np.power(2, stats.norm(miu, sigma).rvs(size=n_samples, random_state=random_state))
+        return sample_log_normal_noise(
+            miu=miu, s=s, f=f, n_samples=n_samples, random_state=random_state
+        )
 
     def _check_basic_info(self):
         """Validates that requested cell types/datasets exist in the source file."""
@@ -2327,148 +1628,20 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         self.merged_sc_dataset = self.merged_sc_dataset[self.merged_sc_dataset_obs.index, :]
 
     def _check_intermediate_generated_gep(self):
-        """
-        if the generation process broke accidentally,
-        generated intermediate result can be used to recovery generation process
-        """
-        if getattr(self, "serial_sampling_seed_metadata", None) is not None:
-            artifacts = [
-                self.generated_cell_fraction_fp,
-                self.generated_bulk_gep_csv_fp,
-                self.sampled_sc_cell_id_file_path,
-            ]
-            if any(path.exists() for path in artifacts) and not all(path.exists() for path in artifacts):
-                raise ValueError(
-                    "Incomplete serial simulation artifacts cannot be resumed; "
-                    "use a new dataset name or output location. Existing files were preserved."
-                )
-        if self.generated_cell_fraction_fp.exists():
-            gen_cell_frac = pd.read_csv(self.generated_cell_fraction_fp, index_col=0)
-            if (
-                getattr(self, "serial_sampling_seed_metadata", None) is not None
-                and gen_cell_frac.index.has_duplicates
-            ):
-                raise ValueError(
-                    "Intermediate cell-fraction samples contain duplicate IDs. "
-                    "Use a new dataset name/output location; artifacts are preserved."
-                )
-            gen_cell_frac = gen_cell_frac[~gen_cell_frac.index.duplicated(keep='first')].copy()
-            if self.generated_bulk_gep_csv_fp.exists():
-                gen_bulk_gep = pd.read_csv(self.generated_bulk_gep_csv_fp, index_col=0, usecols=[0, 1])
-                if (
-                    getattr(self, "serial_sampling_seed_metadata", None) is not None
-                    and gen_bulk_gep.index.has_duplicates
-                ):
-                    raise ValueError(
-                        "Intermediate expression samples contain duplicate IDs. "
-                        "Use a new dataset name/output location; artifacts are preserved."
-                    )
-                gen_bulk_gep = gen_bulk_gep[~gen_bulk_gep.index.duplicated(keep='first')].copy()
-                common_inx = [i for i in gen_cell_frac.index if i in gen_bulk_gep.index]
-                if common_inx and (len(common_inx) == gen_bulk_gep.shape[0]) and (len(common_inx) == gen_cell_frac.shape[0]):
-                    if getattr(self, "serial_sampling_seed_metadata", None) is not None:
-                        selected_ids = pd.read_csv(
-                            self.sampled_sc_cell_id_file_path, index_col=0, usecols=[0]
-                        ).index.unique()
-                        if set(selected_ids) != set(common_inx):
-                            raise ValueError(
-                                "Intermediate expression and sampled-cell IDs differ. "
-                                "Use a new dataset name/output location; existing files were preserved."
-                            )
-                    self.generated_bulk_gep_counter = len(common_inx)
-                    if 'seg_random' in gen_cell_frac.iloc[-1].name:
-                        n_round = int(gen_cell_frac.iloc[-1].name.split('_')[3])
-                    else:
-                        n_round = int(gen_cell_frac.iloc[-1].name.split('_')[2])
-                    self.n_round = n_round + 1
-                    logger.info(f'The following intermediate generated result will be reused: \n'
-                          f'{self.generated_cell_fraction_fp}, {self.generated_bulk_gep_csv_fp}.\n'
-                          f'self.n_round will be reset to {self.n_round}, '
-                          f'self.generated_bulk_gep_counter will be reset to {self.generated_bulk_gep_counter}')
-                    if self.ref_neighbor_counter_fp.exists():
-                        ref2n_neighbors = pd.read_csv(self.ref_neighbor_counter_fp, index_col=0).to_dict()['0']
-                        self.ref_neighbor_counter = ref2n_neighbors.copy()
-                else:
-                    if (
-                        getattr(self, "filtering_space", None) is not None
-                        or getattr(self, "serial_sampling_seed_metadata", None) is not None
-                    ):
-                        raise ValueError(
-                            "Intermediate expression and cell-fraction samples do not match. "
-                            "Use a new dataset name/output location; artifacts are not deleted."
-                        )
-                    files_to_remove = [
-                        self.generated_cell_fraction_fp,
-                        self.generated_bulk_gep_csv_fp,
-                        self.sampled_sc_cell_id_file_path,
-                    ]
-                    for fp in files_to_remove:
-                        try:
-                            Path(fp).unlink(missing_ok=True)
-                        except Exception as e:
-                            logger.warning(f"Failed to remove {fp}: {e}")
+        check_intermediate_generated_gep(self)
 
     def _save_simulated_bulk_gep(
-            self,
-            gep: pd.DataFrame,
-            cell_id: pd.DataFrame,
-            cell_fraction: Optional[pd.DataFrame] = None
+        self,
+        gep: pd.DataFrame,
+        cell_id: pd.DataFrame,
+        cell_fraction: Optional[pd.DataFrame] = None,
     ) -> None:
-        """Save generated GEPs and metadata."""
-        precision = "%.17g" if getattr(self, "filtering_space", None) is not None else "%g"
-        append_to_csv(gep, self.generated_bulk_gep_csv_fp, float_format=precision)
-        append_to_csv(cell_id, self.sampled_sc_cell_id_file_path)
-
-        if cell_fraction is not None:
-            append_to_csv(
-                cell_fraction,
-                self.generated_cell_fraction_fp,
-                index_label='sample_id'
-            )
-
-        if self.ref_neighbor_counter:
-            pd.DataFrame.from_dict(
-                self.ref_neighbor_counter, orient='index'
-            ).to_csv(self.ref_neighbor_counter_fp)
+        save_simulated_bulk_gep(self, gep=gep, cell_id=cell_id, cell_fraction=cell_fraction)
 
     def _filter_gep_by_reference(self, simulated_gep, n_top: int = None) -> Union[pd.DataFrame, None]:
-        """
-        Filtering generated GEP by reference dataset, such as TCGA
-
-        :param simulated_gep: simulated GEPs that need to filter by reference, TPM
-        :param n_top: if too many neighbors were founded for one single sample, only keep n_top neighbors
-        """
-
-        # print(marker_ratio_ref.head(2))
-        exp_obj_simu_gep = ExpObj(exp_file=simulated_gep, exp_type='TPM')
-        exp_obj_simu_gep.cal_marker_gene_ratio(agg_methods={'CD4 T': 'max', 'B Cells': 'max'},
-                                               cell_types=self.cell_type_used)
-        marker_ratio_simu_gep = exp_obj_simu_gep.get_marker_ratios()
-
-        # the distance of nearest neighbor for each sample
-        # quantile = 0.999
-        if self.q_dis_nn_ref_upper == 0:
-            qn1 = QueryNeighbors(df_file=self.marker_ratio_ref)
-            # quantile of distance
-            self.q_dis_nn_ref_upper = qn1.get_quantile_of_nn_distance(quantile=self.filtering_quantile_upper)
-            logger.info(f'Quantile distance of {self.filtering_quantile_upper * 100}% is: {self.q_dis_nn_ref_upper}')
-        # nn_dis = qn1.get_nn()
-
-        qn2 = QueryNeighbors(df_file=marker_ratio_simu_gep)
-        current_ref_nc = sorted(self.ref_neighbor_counter.items(), key=lambda x: x[1])
-        _keep_ref = [i for i, j in current_ref_nc if j < self.n_neighbors_each_ref]
-        ref_neighbors_within_radius = qn2.get_neighbors_by_radius(
-            radius=self.q_dis_nn_ref_upper, n_top=n_top, share_neighbors=False,
-            q_df_file=self.marker_ratio_ref.loc[_keep_ref, :].copy(),
-            )
-        ref2n_neighbors = ref_neighbors_within_radius.groupby(ref_neighbors_within_radius.index).count()
-        _keep_neighbors = []
-        for i, n_n in ref2n_neighbors.iterrows():
-            self.ref_neighbor_counter[i] += n_n['nn']
-        if ref_neighbors_within_radius.shape[0] > 0:
-            return simulated_gep.loc[ref_neighbors_within_radius['nn'], :].copy()
-        else:
-            return None
+        return filter_gep_by_reference(
+            self, simulated_gep=simulated_gep, n_top=n_top, exp_obj_cls=ExpObj
+        )
 
     def _read_sct_dataset(self, latent_z_nn_info_file=None, load_expression: bool = True, backed: Optional[str] = None):
         """

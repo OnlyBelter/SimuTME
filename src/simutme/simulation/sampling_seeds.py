@@ -41,6 +41,13 @@ def stream_rng(seed, *keys):
     return np.random.RandomState(stream_words(seed, *keys))
 
 
+def stream_generator(seed, *keys) -> np.random.Generator:
+    """Derive an explicit np.random.Generator from integer stream keys."""
+    return np.random.default_rng(
+        np.random.SeedSequence([int(seed), *(int(key) for key in keys)])
+    )
+
+
 def file_identity(path):
     if path is None:
         return None

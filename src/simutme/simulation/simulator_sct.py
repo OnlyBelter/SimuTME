@@ -13,6 +13,7 @@ from ..utility import (
     create_h5ad_dataset,
     get_distance_matrices_by_class,
     get_neighbor_indices_by_class,
+    read_expression_staging_ids,
 )
 from .nneighbors_shared_memory import CompactNeighborData, NeighborData
 from .all_cell_neighbors import AllCellNeighborSampler, validate_cell_cap
@@ -167,7 +168,9 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
         if mode_path.exists():
             if json.loads(mode_path.read_text()) != mode:
                 raise ValueError("SCT sampling mode changed; use a new SCT dataset name.")
-        elif max_cells_per_cell_type == "all" and self.generated_bulk_gep_csv_fp.exists():
+        elif max_cells_per_cell_type == "all" and (
+            self.generated_bulk_gep_staging_fp.exists() or self.generated_bulk_gep_csv_fp.exists()
+        ):
             raise ValueError("Unmarked partial SCT output cannot resume in all-cell mode; use a new name.")
         self.sct_sampling_seed_metadata = None
         if sampling_method == "n_neighbors":
@@ -200,8 +203,8 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
             }
             self.sct_sampling_seed_metadata = resolve_dataset_seed(
                 seed_path, sct_sampling_seed, settings,
-                [self.generated_bulk_gep_csv_fp, self.generated_cell_fraction_fp,
-                 self.sampled_sc_cell_id_file_path],
+                [self.generated_bulk_gep_staging_fp, self.generated_bulk_gep_csv_fp,
+                 self.generated_cell_fraction_fp, self.sampled_sc_cell_id_file_path],
             )
             logger.info(
                 "SCT sampling seed: %s (%s), metadata: %s",
@@ -230,7 +233,8 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
         if self.sct_sampling_seed_metadata is not None:
             verify_or_record_artifact(
                 seed_path, self.sct_sampling_seed_metadata, self.generated_cell_fraction_fp,
-                [self.generated_bulk_gep_csv_fp, self.sampled_sc_cell_id_file_path],
+                [self.generated_bulk_gep_staging_fp, self.generated_bulk_gep_csv_fp,
+                 self.sampled_sc_cell_id_file_path],
             )
             seed_ids = pd.read_csv(
                 self.generated_cell_fraction_fp, index_col=0, usecols=[0]
@@ -327,8 +331,9 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
 
         # Check for existing partial results
         existed_ids = pd.Index([])
-        if self.generated_bulk_gep_csv_fp.exists():
-            existed_ids = pd.read_csv(self.generated_bulk_gep_csv_fp, index_col=0, usecols=[0]).index
+        expression_fp = self._expression_intermediate_fp()
+        if expression_fp.exists():
+            existed_ids = read_expression_staging_ids(expression_fp)
         if self.sct_sampling_seed_metadata is not None:
             selected_exists = self.sampled_sc_cell_id_file_path.exists()
             if bool(len(existed_ids)) != selected_exists or existed_ids.has_duplicates:
@@ -735,7 +740,7 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
         """Create final H5AD."""
         data_info = f'Simulated {self.generated_bulk_gep_counter} SCT GEPs, log2(TPM + 1)'
         create_h5ad_dataset(
-            simulated_bulk_exp_file_path=self.generated_bulk_gep_csv_fp,
+            simulated_bulk_exp_file_path=self._expression_intermediate_fp(),
             cell_fraction_file_path=self.generated_cell_fraction_fp,
             dataset_info=data_info,
             result_file_path=self.generated_bulk_gep_fp
@@ -798,9 +803,11 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
             self,
             sample_names: List[str],
             cols: List[str],
-            n_cell_types: int
+            n_cell_types: int,
+            rng: Optional[np.random.Generator] = None,
     ) -> pd.DataFrame:
         """Generate fractions for negative (mixed) samples - vectorized."""
+        generator = np.random.default_rng() if rng is None else rng
         # Pre-allocate array
         data = np.zeros((self.n_samples, n_cell_types), dtype=np.float32)
 
@@ -826,11 +833,11 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
                 # All cell types - simple assignment
                 data[current_idx:end_idx, :] = frac_val
             else:
-                # Vectorized random selection for multiple rows
-                # Generate all random choices at once
-                for row_offset in range(n_rows):
-                    chosen_indices = np.random.choice(n_cell_types, size=n_ct, replace=False)
-                    data[current_idx + row_offset, chosen_indices] = frac_val
+                chosen_indices = np.argpartition(
+                    generator.random((n_rows, n_cell_types)), n_ct, axis=1
+                )[:, :n_ct]
+                row_indices = np.arange(current_idx, end_idx)[:, None]
+                data[row_indices, chosen_indices] = frac_val
 
             current_idx = end_idx
 

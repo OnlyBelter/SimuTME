@@ -16,6 +16,7 @@ from threadpoolctl import threadpool_limits
 from tqdm import tqdm
 
 from .sampling import generate_cell_fraction
+from .sampling_seeds import stream_generator, stream_rng
 from .simu_helper import DatasetType
 from .simulator import BulkGEPGenerator, _candidate_batch_size
 
@@ -49,23 +50,21 @@ def _initialize_worker(
 
 def _run_batch(batch_id, cancer_type=None):
     generator, obs, config = _WORKER
-    seed = np.random.SeedSequence([config["seed"], batch_id]).generate_state(4)
-    np.random.seed(seed)
+    batch_rng = stream_rng(config["seed"], batch_id)
     space = generator.filtering_space
     space.range_input = space.range_kept = 0
     space.distance_input = space.distance_kept = 0
     space.mgep_distance_input = space.mgep_distance_kept = 0
     started = perf_counter()
     sampling_method = config.get("sampling_method_prop", "segment")
-    fraction_rng = None
     if sampling_method == "dirichlet":
         fraction_seed = config.get("dirichlet_sampling_seed")
         if fraction_seed is None:
             fraction_seed = config["seed"]
         # Keep the fraction stream distinct from candidate and subgroup streams.
-        fraction_rng = np.random.default_rng(
-            np.random.SeedSequence([fraction_seed, batch_id, 2])
-        )
+        fraction_rng = stream_generator(fraction_seed, batch_id, 2)
+    else:
+        fraction_rng = batch_rng
     fractions = generate_cell_fraction(
         sampling_method=sampling_method,
         n_cell_frac=config["batch_size"],
@@ -83,11 +82,13 @@ def _run_batch(batch_id, cancer_type=None):
     sampled_at = perf_counter()
     selected = generator._sc_sampling(
         cell_frac=fractions, n_threads=1, obs_df=obs, sc_dataset=DatasetType.SCT,
+        rng=batch_rng,
     )
     aggregated_at = perf_counter()
     expression = generator._map_cell_id2exp(
         selected_cell_id=selected, simu_method="mul", sc_dataset=DatasetType.SCT,
         cell_frac=fractions, add_noise=config["add_noise"], noise_params=config["noise_params"],
+        noise_rng=batch_rng,
     )
     filtered_at = perf_counter()
     subgroup_seed = None

@@ -183,6 +183,7 @@ def get_sample_id_random(
         sc_dataset: Optional[str] = None,
         minimum_n_base: int = 1,
         glioma_epi_ratio: float = 0.1,
+        rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None,
 ) -> Union[Tuple[str, ...], Tuple[Tuple[str, ...], ...]]:
     """
     Select sample IDs by random sampling from single-cell metadata.
@@ -226,11 +227,13 @@ def get_sample_id_random(
     if n_base == 0:
         return tuple()
 
+    random = np.random if rng is None else rng
+
     # Optional splitting of cancer cells into glioma vs epithelial
     if sc_dataset == 'sct_dataset' and cell_type == 'Cancer Cells':
         available_types = obs_df[class_by].unique()
         if 'Epithelial Cells' in available_types and 'Glioma Cells' in available_types:
-            cell_type = 'Glioma Cells' if np.random.random() <= glioma_epi_ratio else 'Epithelial Cells'
+            cell_type = 'Glioma Cells' if random.random() <= glioma_epi_ratio else 'Epithelial Cells'
 
     # Filter by target class
     if class_by not in obs_df.columns:
@@ -274,7 +277,7 @@ def get_sample_id_random(
 
         # Optionally restrict to one patient per simulated sample
         if groupby_patient_count is not None and len(groupby_patient_count) > 0:
-            selected_patient_id = np.random.choice(groupby_patient_count.index)
+            selected_patient_id = random.choice(groupby_patient_count.index)
             all_samples_id = obs_df.loc[obs_df['sample_id'] == selected_patient_id].index.to_list()
         else:
             all_samples_id = obs_df.index.to_list()
@@ -285,7 +288,7 @@ def get_sample_id_random(
         elif len(all_samples_id) < minimum_n_base:
             continue  # Skip this patient if not enough cells
         else:
-            sample_ids = tuple(sorted(np.random.choice(all_samples_id, n_base, replace=False)))
+            sample_ids = tuple(sorted(random.choice(all_samples_id, n_base, replace=False)))
 
         # Store unique samples
         if sample_ids not in selected_samples:

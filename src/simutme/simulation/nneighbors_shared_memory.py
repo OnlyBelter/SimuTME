@@ -100,11 +100,188 @@ NeighborData = Union[Tuple[np.ndarray, List[str]], CompactNeighborData]
 
 
 @dataclass
+class _SubPool:
+    """Pre-indexed candidate pool for a cell type (or dataset/patient slice)."""
+    id_pool: List[str]
+    indices_pool: np.ndarray
+    matches_full_pool: bool
+    raw_count: int
+    dataset_ids: Optional[List[str]] = None
+    _patient_source_ids: Optional[np.ndarray] = None
+    _patient_raw_ids: Optional[np.ndarray] = None
+    _patient_pools_cache: Optional[Tuple[List[Tuple[Any, int]], Dict[Any, '_SubPool']]] = None
+
+
+@dataclass
+class _ClassPool:
+    """Pre-indexed obs_df metadata for one (class_by, cell_type) pair."""
+    full: _SubPool
+    has_dataset_id: bool
+    dataset_order: List[Any]
+    dataset_counts: Dict[Any, int]
+    dataset_pools: Dict[Any, _SubPool]
+    has_sample_id: bool
+
+
+class WorkerSamplingIndex:
+    """Pre-indexed lookup tables built once per worker or sampling loop."""
+
+    def __init__(self, obs_df: pd.DataFrame, distance_dict: Dict[str, NeighborData]):
+        self.obs_df = obs_df
+        self.distance_dict = distance_dict
+        self.has_dataset_id = 'dataset_id' in obs_df.columns
+        self.has_sample_id = 'sample_id' in obs_df.columns
+        self.class_value_sets: Dict[str, set] = {}
+        self.available_by_col: Dict[str, set] = {}
+        for col in ('cell_type', 'cell_subtype'):
+            if col in obs_df.columns:
+                col_values = obs_df[col]
+                self.class_value_sets[col] = set(col_values.astype(str))
+                self.available_by_col[col] = set(col_values.unique().tolist())
+
+        self.cell_id_to_matrix_idx: Dict[str, Dict[str, int]] = {}
+        self.all_samples_id: Dict[str, List[str]] = {}
+        for ct, neighbor_data in distance_dict.items():
+            cell_ids = (
+                neighbor_data.cell_ids
+                if isinstance(neighbor_data, CompactNeighborData)
+                else neighbor_data[1]
+            )
+            self.all_samples_id[ct] = cell_ids
+            self.cell_id_to_matrix_idx[ct] = {cid: idx for idx, cid in enumerate(cell_ids)}
+
+        self._class_pools: Dict[Tuple[str, str], Optional[_ClassPool]] = {}
+        for ct in distance_dict:
+            for col in ('cell_type', 'cell_subtype'):
+                if col in self.class_value_sets and ct in self.class_value_sets[col]:
+                    self.get_class_pool(col, ct)
+                    break
+
+    def get_available_values(self, class_by: str) -> set:
+        if class_by not in self.available_by_col:
+            self.available_by_col[class_by] = set(self.obs_df[class_by].unique().tolist())
+        return self.available_by_col[class_by]
+
+    def _build_subpool(
+        self,
+        obs_slice: pd.DataFrame,
+        id_to_idx: Dict[str, int],
+        all_ids: List[str],
+    ) -> _SubPool:
+        raw_count = len(obs_slice)
+        raw_index = obs_slice.index.to_list()
+        id_pool: List[str] = []
+        indices_list: List[int] = []
+        keep_positions: List[int] = []
+        for pos, cid in enumerate(raw_index):
+            idx = id_to_idx.get(cid)
+            if idx is not None:
+                id_pool.append(cid)
+                indices_list.append(idx)
+                keep_positions.append(pos)
+        indices_pool = np.asarray(indices_list, dtype=np.int64)
+        matches_full_pool = (
+            len(id_pool) == len(all_ids) and id_pool == all_ids
+        )
+        dataset_ids = None
+        if self.has_dataset_id:
+            ds_values = obs_slice['dataset_id'].to_numpy()
+            dataset_ids = [str(ds_values[p]) for p in keep_positions]
+        patient_source_ids = None
+        patient_raw_ids = None
+        if self.has_sample_id:
+            raw_sample_ids = obs_slice['sample_id'].to_numpy()
+            patient_raw_ids = raw_sample_ids
+            patient_source_ids = raw_sample_ids[keep_positions] if keep_positions else raw_sample_ids[:0]
+        return _SubPool(
+            id_pool=id_pool,
+            indices_pool=indices_pool,
+            matches_full_pool=matches_full_pool,
+            raw_count=raw_count,
+            dataset_ids=dataset_ids,
+            _patient_source_ids=patient_source_ids,
+            _patient_raw_ids=patient_raw_ids,
+        )
+
+    def get_class_pool(self, class_by: str, cell_type: str) -> Optional[_ClassPool]:
+        key = (class_by, cell_type)
+        if key in self._class_pools:
+            return self._class_pools[key]
+
+        obs_filtered = self.obs_df.loc[self.obs_df[class_by] == cell_type]
+        if obs_filtered.empty:
+            self._class_pools[key] = None
+            return None
+
+        id_to_idx = self.cell_id_to_matrix_idx[cell_type]
+        all_ids = self.all_samples_id[cell_type]
+        full_pool = self._build_subpool(obs_filtered, id_to_idx, all_ids)
+
+        dataset_order: List[Any] = []
+        dataset_counts: Dict[Any, int] = {}
+        dataset_pools: Dict[Any, _SubPool] = {}
+        if self.has_dataset_id:
+            for ds_id, ds_group in obs_filtered.groupby('dataset_id', observed=True):
+                dataset_order.append(ds_id)
+                dataset_counts[ds_id] = len(ds_group)
+                dataset_pools[ds_id] = self._build_subpool(ds_group, id_to_idx, all_ids)
+
+        class_pool = _ClassPool(
+            full=full_pool,
+            has_dataset_id=self.has_dataset_id,
+            dataset_order=dataset_order,
+            dataset_counts=dataset_counts,
+            dataset_pools=dataset_pools,
+            has_sample_id=self.has_sample_id,
+        )
+        self._class_pools[key] = class_pool
+        return class_pool
+
+    def get_patient_pools(
+        self,
+        sub_pool: _SubPool,
+        cell_type: str,
+    ) -> Tuple[List[Tuple[Any, int]], Dict[Any, _SubPool]]:
+        if sub_pool._patient_pools_cache is not None:
+            return sub_pool._patient_pools_cache
+        raw_series = pd.Series(sub_pool._patient_raw_ids)
+        counts_series = raw_series.groupby(raw_series).size()
+        patient_counts = list(zip(counts_series.index.to_list(), counts_series.to_numpy().tolist()))
+
+        all_ids = self.all_samples_id[cell_type]
+        patient_to_positions: Dict[Any, List[int]] = {}
+        for pos, pid in enumerate(sub_pool._patient_source_ids):
+            patient_to_positions.setdefault(pid, []).append(pos)
+
+        patient_map: Dict[Any, _SubPool] = {}
+        for pid, raw_cnt in patient_counts:
+            positions = patient_to_positions.get(pid, [])
+            p_ids = [sub_pool.id_pool[p] for p in positions]
+            p_idx = sub_pool.indices_pool[positions] if positions else np.empty(0, dtype=np.int64)
+            p_ds = (
+                [sub_pool.dataset_ids[p] for p in positions]
+                if sub_pool.dataset_ids is not None
+                else None
+            )
+            patient_map[pid] = _SubPool(
+                id_pool=p_ids,
+                indices_pool=p_idx,
+                matches_full_pool=(len(p_ids) == len(all_ids) and p_ids == all_ids),
+                raw_count=raw_cnt,
+                dataset_ids=p_ds,
+            )
+
+        sub_pool._patient_pools_cache = (patient_counts, patient_map)
+        return sub_pool._patient_pools_cache
+
+
+@dataclass
 class WorkerSharedData:
     """Container for shared data in worker processes."""
     obs_df: pd.DataFrame
     distance_dict: Dict[str, NeighborData]
     shm_handles: List[shared_memory.SharedMemory] = field(default_factory=list)
+    sampling_index: Optional[WorkerSamplingIndex] = None
 
     def close(self):
         """Close all shared memory handles (don't unlink - main process does that)."""
@@ -344,6 +521,7 @@ class SharedDataManager:
 
 # Global worker state (module-level for multiprocessing)
 _worker_data: Optional[WorkerSharedData] = None
+_worker_cleanup_registered: bool = False
 
 
 def worker_init(metadata: dict) -> None:
@@ -357,7 +535,7 @@ def worker_init(metadata: dict) -> None:
     metadata : dict
         Metadata from SharedDataManager.get_metadata()
     """
-    global _worker_data
+    global _worker_data, _worker_cleanup_registered
 
     # Clean up any existing state
     if _worker_data is not None:
@@ -394,11 +572,16 @@ def worker_init(metadata: dict) -> None:
             else:
                 distance_dict[cell_type] = (array, cell_ids)
 
+        sampling_index = WorkerSamplingIndex(obs_df=obs_df, distance_dict=distance_dict)
         _worker_data = WorkerSharedData(
             obs_df=obs_df,
             distance_dict=distance_dict,
-            shm_handles=shm_handles
+            shm_handles=shm_handles,
+            sampling_index=sampling_index,
         )
+        if not _worker_cleanup_registered:
+            atexit.register(worker_cleanup)
+            _worker_cleanup_registered = True
 
         logger.debug(f"Worker {os.getpid()} initialized with {len(distance_dict)} distance matrices")
 
@@ -422,11 +605,18 @@ def worker_cleanup() -> None:
 def resolve_sampling_class(
     obs_df: pd.DataFrame,
     requested_cell_type: str,
+    sampling_index: Optional[WorkerSamplingIndex] = None,
 ) -> Tuple[str, str]:
     """Resolve a requested label using parent type before subtype metadata."""
-    for class_by in ("cell_type", "cell_subtype"):
-        if class_by in obs_df.columns and requested_cell_type in set(obs_df[class_by].astype(str)):
-            return requested_cell_type, class_by
+    if sampling_index is not None:
+        for class_by in ("cell_type", "cell_subtype"):
+            values = sampling_index.class_value_sets.get(class_by)
+            if values is not None and requested_cell_type in values:
+                return requested_cell_type, class_by
+    else:
+        for class_by in ("cell_type", "cell_subtype"):
+            if class_by in obs_df.columns and requested_cell_type in set(obs_df[class_by].astype(str)):
+                return requested_cell_type, class_by
 
     available = {
         column: sorted(obs_df[column].dropna().astype(str).unique().tolist())
@@ -468,12 +658,16 @@ def worker_sample(args: tuple) -> Union[Tuple[str, ...], Tuple[Tuple[str, ...], 
         )
 
     task = SampleTaskArgs.from_tuple(args)
-    if task.random_seed is not None:
-        np.random.seed(np.asarray(task.random_seed, dtype=np.uint32))
+    task_rng = (
+        np.random.RandomState(np.asarray(task.random_seed, dtype=np.uint32))
+        if task.random_seed is not None
+        else np.random.default_rng()
+    )
 
     resolved_cell_type, resolved_class_by = resolve_sampling_class(
         _worker_data.obs_df,
         task.cell_type,
+        sampling_index=_worker_data.sampling_index,
     )
     if resolved_cell_type not in _worker_data.distance_dict:
         available = list(_worker_data.distance_dict.keys())
@@ -496,6 +690,8 @@ def worker_sample(args: tuple) -> Union[Tuple[str, ...], Tuple[Tuple[str, ...], 
             minimum_n_base=task.minimum_n_base,
             glioma_epi_ratio=task.glioma_epi_ratio,
             neighbor_sampling_scheme=task.neighbor_sampling_scheme,
+            sampling_index=_worker_data.sampling_index,
+            rng=task_rng,
         )
     except Exception as e:
         logger.error(f"Error processing cell_type={task.cell_type}: {e}")
@@ -590,6 +786,8 @@ def get_sample_id_with_neighbors(
         minimum_n_base: int = 1,
         glioma_epi_ratio: float = 0.1,
         neighbor_sampling_scheme: str = 'single_anchor',
+        sampling_index: Optional[WorkerSamplingIndex] = None,
+        rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None,
 ) -> Union[Tuple[str, ...], Tuple[Tuple[str, ...], ...]]:
     """
     Select sample IDs using pre-computed per-class neighbor data.
@@ -633,12 +831,17 @@ def get_sample_id_with_neighbors(
     if n_base == 0:
         return tuple()
 
+    if sampling_index is None:
+        sampling_index = WorkerSamplingIndex(obs_df=obs_df, distance_dict=distance_dict)
+
     cell_type = _resolve_neighbor_sampling_cell_type(
         obs_df=obs_df,
         cell_type=cell_type,
         class_by=class_by,
         sc_dataset=sc_dataset,
         glioma_epi_ratio=glioma_epi_ratio,
+        sampling_index=sampling_index,
+        rng=rng,
     )
     if isinstance(distance_dict.get(cell_type), CompactNeighborData):
         if sep_by_patient or neighbor_sampling_scheme != 'single_anchor':
@@ -656,6 +859,8 @@ def get_sample_id_with_neighbors(
             class_by=class_by,
             sep_by_patient=sep_by_patient,
             minimum_n_base=minimum_n_base,
+            sampling_index=sampling_index,
+            rng=rng,
         )
     else:
         sampler = lambda: _sample_single_neighbor_group(
@@ -666,6 +871,8 @@ def get_sample_id_with_neighbors(
             class_by=class_by,
             sep_by_patient=sep_by_patient,
             minimum_n_base=minimum_n_base,
+            sampling_index=sampling_index,
+            rng=rng,
         )[0]
 
     selected_samples: Dict[Tuple[str, ...], int] = {}
@@ -694,11 +901,18 @@ def _resolve_neighbor_sampling_cell_type(
         class_by: str,
         sc_dataset: str,
         glioma_epi_ratio: float,
+        sampling_index: Optional[WorkerSamplingIndex] = None,
+        rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None,
 ) -> str:
     if sc_dataset == 'sct_dataset' and cell_type == 'Cancer Cells':
-        available_types = obs_df[class_by].unique()
+        available_types = (
+            sampling_index.get_available_values(class_by)
+            if sampling_index is not None
+            else obs_df[class_by].unique()
+        )
         if 'Epithelial Cells' in available_types and 'Glioma Cells' in available_types:
-            return 'Glioma Cells' if np.random.random() <= glioma_epi_ratio else 'Epithelial Cells'
+            random = np.random if rng is None else rng
+            return 'Glioma Cells' if random.random() <= glioma_epi_ratio else 'Epithelial Cells'
     return cell_type
 
 
@@ -712,7 +926,10 @@ def _sample_single_neighbor_group(
         minimum_n_base: int = 1,
         required_dataset_id: Optional[str] = None,
         excluded_dataset_id: Optional[str] = None,
+        sampling_index: Optional[WorkerSamplingIndex] = None,
+        rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None,
 ) -> Tuple[Tuple[str, ...], Optional[str]]:
+    random = np.random if rng is None else rng
     if cell_type not in distance_dict:
         raise ValueError(
             f"Cell type '{cell_type}' not found in distance_dict. "
@@ -725,55 +942,70 @@ def _sample_single_neighbor_group(
         distance_matrix = None
     else:
         distance_matrix, all_samples_id = neighbor_data
-    cell_id_to_matrix_idx = {cell_id: idx for idx, cell_id in enumerate(all_samples_id)}
+
     if len(all_samples_id) < minimum_n_base:
         raise ValueError(
             f"The number of cells in '{cell_type}' ({len(all_samples_id)}) is less than "
             f"minimum_n_base ({minimum_n_base})."
         )
 
-    obs_df_filtered = obs_df.loc[obs_df[class_by] == cell_type].copy()
-    if obs_df_filtered.empty:
+    if sampling_index is None:
+        sampling_index = WorkerSamplingIndex(obs_df=obs_df, distance_dict=distance_dict)
+
+    class_pool = sampling_index.get_class_pool(class_by, cell_type)
+    if class_pool is None:
         raise ValueError(f"No cells found for cell type '{cell_type}'.")
 
     selected_dataset_id = None
-    if 'dataset_id' in obs_df_filtered.columns:
-        dataset_counts = obs_df_filtered.groupby('dataset_id', observed=True)[class_by].count()
-        candidate_datasets = dataset_counts.index.to_list()
+    active_pool = class_pool.full
+    if class_pool.has_dataset_id:
+        candidate_datasets = class_pool.dataset_order
         if required_dataset_id is not None:
-            if required_dataset_id not in dataset_counts.index:
+            if required_dataset_id not in class_pool.dataset_pools:
                 raise ValueError(
                     f"Requested dataset_id {required_dataset_id!r} not available for cell type {cell_type!r}."
                 )
             selected_dataset_id = required_dataset_id
         elif excluded_dataset_id is not None:
             preferred = [ds_id for ds_id in candidate_datasets if ds_id != excluded_dataset_id]
-            feasible = [ds_id for ds_id in preferred if dataset_counts.loc[ds_id] >= minimum_n_base]
+            feasible = [ds_id for ds_id in preferred if class_pool.dataset_counts[ds_id] >= minimum_n_base]
             if feasible:
-                selected_dataset_id = str(np.random.choice(feasible))
+                selected_dataset_id = str(random.choice(feasible))
         if selected_dataset_id is not None:
-            obs_df_filtered = obs_df_filtered.loc[obs_df_filtered['dataset_id'] == selected_dataset_id].copy()
+            active_pool = class_pool.dataset_pools.get(selected_dataset_id)
+            if active_pool is None:
+                # Handle non-str dataset_id keys when str(random.choice(...)) stringifies
+                for ds_key, ds_pool in class_pool.dataset_pools.items():
+                    if str(ds_key) == selected_dataset_id:
+                        active_pool = ds_pool
+                        break
+            if active_pool is None:
+                active_pool = _SubPool(
+                    id_pool=[],
+                    indices_pool=np.empty(0, dtype=np.int64),
+                    matches_full_pool=False,
+                    raw_count=0,
+                    dataset_ids=[] if class_pool.has_dataset_id else None,
+                )
 
-    groupby_patient_count = None
     if sep_by_patient:
-        if 'sample_id' not in obs_df_filtered.columns:
+        if not class_pool.has_sample_id:
             raise KeyError('Column "sample_id" required when sep_by_patient=True.')
-        groupby_patient_count = obs_df_filtered.groupby('sample_id')[class_by].count()
-        groupby_patient_count = groupby_patient_count[groupby_patient_count > n_base + 10]
-        if groupby_patient_count.empty:
+        patient_counts, patient_map = sampling_index.get_patient_pools(active_pool, cell_type)
+        eligible_patients = [pid for pid, cnt in patient_counts if cnt > n_base + 10]
+        if not eligible_patients:
             raise ValueError(
                 f"No patient has enough cells (> {n_base + 10}) in '{cell_type}'."
             )
+        selected_patient_id = random.choice(eligible_patients)
+        if selected_patient_id in patient_map:
+            active_pool = patient_map[selected_patient_id]
+        else:
+            # Handle numpy scalar coercion (e.g. np.str_ vs str, np.int64 vs int)
+            active_pool = patient_map[selected_patient_id.item() if hasattr(selected_patient_id, 'item') else selected_patient_id]
 
-    if groupby_patient_count is not None and len(groupby_patient_count) > 0:
-        selected_patient_id = np.random.choice(groupby_patient_count.index)
-        patient_mask = obs_df_filtered['sample_id'] == selected_patient_id
-        id_pool = obs_df_filtered.loc[patient_mask].index.to_list()
-    else:
-        id_pool = obs_df_filtered.index.to_list()
-
-    indices_pool = [cell_id_to_matrix_idx[cid] for cid in id_pool if cid in cell_id_to_matrix_idx]
-    id_pool = [cid for cid in id_pool if cid in cell_id_to_matrix_idx]
+    id_pool = active_pool.id_pool
+    indices_pool = active_pool.indices_pool
 
     if len(id_pool) < minimum_n_base:
         raise ValueError(
@@ -781,23 +1013,27 @@ def _sample_single_neighbor_group(
             f"minimum_n_base ({minimum_n_base})."
         )
 
-    if selected_dataset_id is None and 'dataset_id' in obs_df_filtered.columns and id_pool:
-        selected_dataset_id = str(obs_df_filtered.loc[id_pool[0], 'dataset_id'])
+    if selected_dataset_id is None and active_pool.dataset_ids is not None and id_pool:
+        selected_dataset_id = active_pool.dataset_ids[0]
 
     if minimum_n_base <= len(id_pool) <= n_base:
         return tuple(sorted(id_pool)), selected_dataset_id
 
-    anchor_local_idx = np.random.randint(0, len(id_pool))
+    anchor_local_idx = (
+        int(random.integers(0, len(id_pool)))
+        if isinstance(random, np.random.Generator)
+        else int(random.randint(0, len(id_pool)))
+    )
     anchor_id = id_pool[anchor_local_idx]
-    anchor_matrix_idx = indices_pool[anchor_local_idx]
-    if 'dataset_id' in obs_df_filtered.columns:
-        selected_dataset_id = str(obs_df_filtered.loc[anchor_id, 'dataset_id'])
+    anchor_matrix_idx = int(indices_pool[anchor_local_idx])
+    if active_pool.dataset_ids is not None:
+        selected_dataset_id = active_pool.dataset_ids[anchor_local_idx]
 
     if n_base == 1:
         return (anchor_id,), selected_dataset_id
 
     if isinstance(neighbor_data, CompactNeighborData):
-        if id_pool != all_samples_id:
+        if not active_pool.matches_full_pool:
             raise ValueError(
                 'Compact neighbor indices require the complete, ordered '
                 'candidate pool without dataset or patient restrictions.'
@@ -828,6 +1064,8 @@ def _sample_ids_two_half_anchor(
         class_by: str = 'cell_type',
         sep_by_patient: bool = False,
         minimum_n_base: int = 1,
+        sampling_index: Optional[WorkerSamplingIndex] = None,
+        rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None,
 ) -> Tuple[str, ...]:
     half_1_size = int(np.ceil(n_base / 2.0))
     half_2_size = int(n_base - half_1_size)
@@ -840,6 +1078,8 @@ def _sample_ids_two_half_anchor(
         class_by=class_by,
         sep_by_patient=sep_by_patient,
         minimum_n_base=minimum_n_base,
+        sampling_index=sampling_index,
+        rng=rng,
     )
 
     if half_2_size == 0:
@@ -857,6 +1097,8 @@ def _sample_ids_two_half_anchor(
             sep_by_patient=sep_by_patient,
             minimum_n_base=minimum_n_base,
             excluded_dataset_id=first_dataset_id,
+            sampling_index=sampling_index,
+            rng=rng,
         )
         used_different_dataset = (
             first_dataset_id is not None and second_dataset_id is not None and first_dataset_id != second_dataset_id
@@ -870,6 +1112,8 @@ def _sample_ids_two_half_anchor(
             class_by=class_by,
             sep_by_patient=sep_by_patient,
             minimum_n_base=minimum_n_base,
+            sampling_index=sampling_index,
+            rng=rng,
         )
 
     if used_different_dataset:

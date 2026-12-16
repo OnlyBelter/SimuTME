@@ -141,7 +141,7 @@ class ReadExp(object):
             raise ValueError(f"Invalid exp_type: {exp_type}. Must be one of {valid_types}")
 
         self.file_type = exp_type
-        self.exp = read_df(exp_file) if isinstance(exp_file, str) else exp_file.copy()
+        self.exp = read_df(exp_file) if isinstance(exp_file, (str, Path)) else exp_file.copy()
 
         if transpose:
             self.exp = self.exp.T

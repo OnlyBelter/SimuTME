@@ -1,13 +1,13 @@
 import os
 import csv
 import time
+import h5py
 import logging
 import warnings
 import numpy as np
 import pandas as pd
 import seaborn as sns
 from tqdm import tqdm
-import multiprocessing
 from pathlib import Path
 import matplotlib as mpl
 import multiprocessing as mp
@@ -354,32 +354,233 @@ def get_cell_num(cell_type_frac, total_num=500):
     return cell_num.round(0).astype(int)
 
 
+EXPRESSION_STAGING_FORMAT = 'expression_staging_v1'
+_EXPRESSION_STAGING_CHUNK_ROWS = 64
+_H5AD_STREAM_BUDGET_BYTES = 64 * 1024 * 1024
+
+
+def is_expression_staging_h5(file_path: str | Path) -> bool:
+    """Return True if *file_path* is an HDF5 expression staging file."""
+    path = Path(file_path)
+    if not path.is_file() or not h5py.is_hdf5(path):
+        return False
+    with h5py.File(path, 'r') as handle:
+        if handle.attrs.get('encoding-type') == 'anndata':
+            return False
+        return (
+            'X' in handle
+            and 'sample_ids' in handle
+            and 'genes' in handle
+        )
+
+
+def append_expression_to_h5(
+    gep: pd.DataFrame,
+    file_path: str | Path,
+    compression: Optional[str] = 'lzf',
+) -> None:
+    """Append simulated expression rows as float32 chunks into an HDF5 staging file."""
+    if gep.empty:
+        return
+    path = Path(file_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    values = gep.to_numpy(dtype=np.float32, copy=False)
+    sample_ids = gep.index.astype(str).to_numpy(dtype=object)
+    genes = gep.columns.astype(str).to_numpy(dtype=object)
+    str_dtype = h5py.string_dtype(encoding='utf-8')
+
+    with h5py.File(path, 'a') as handle:
+        if 'X' not in handle:
+            n_rows, n_genes = values.shape
+            chunk_rows = min(256, max(_EXPRESSION_STAGING_CHUNK_ROWS, 1))
+            handle.attrs['simutme_format'] = EXPRESSION_STAGING_FORMAT
+            handle.create_dataset('genes', data=genes, dtype=str_dtype)
+            handle.create_dataset(
+                'sample_ids',
+                data=sample_ids,
+                maxshape=(None,),
+                chunks=(max(_EXPRESSION_STAGING_CHUNK_ROWS, n_rows),),
+                dtype=str_dtype,
+            )
+            handle.create_dataset(
+                'X',
+                data=values,
+                maxshape=(None, n_genes),
+                chunks=(chunk_rows, max(1, n_genes)),
+                dtype='float32',
+                compression=compression if n_genes > 0 else None,
+            )
+        else:
+            existing_genes = handle['genes'].asstr()[:]
+            if len(existing_genes) != len(genes) or not np.array_equal(existing_genes, genes):
+                raise ValueError('Staged expression gene order differs from existing staging file.')
+            x_ds = handle['X']
+            id_ds = handle['sample_ids']
+            old_n = x_ds.shape[0]
+            new_n = old_n + values.shape[0]
+            x_ds.resize(new_n, axis=0)
+            id_ds.resize(new_n, axis=0)
+            x_ds[old_n:new_n, :] = values
+            id_ds[old_n:new_n] = sample_ids
+        handle.flush()
+
+
+def read_expression_staging_genes(file_path: str | Path) -> List[str]:
+    """Read gene column names from an HDF5 staging file or legacy CSV."""
+    path = Path(file_path)
+    if is_expression_staging_h5(path):
+        with h5py.File(path, 'r') as handle:
+            return handle['genes'].asstr()[:].tolist()
+    return pd.read_csv(path, nrows=0, index_col=0).columns.tolist()
+
+
+def read_expression_staging_ids(file_path: str | Path) -> pd.Index:
+    """Read sample IDs from an HDF5 staging file or legacy CSV without loading X."""
+    path = Path(file_path)
+    if is_expression_staging_h5(path):
+        with h5py.File(path, 'r') as handle:
+            return pd.Index(handle['sample_ids'].asstr()[:].tolist())
+    return pd.read_csv(path, index_col=0, usecols=[0]).index
+
+
+def read_expression_staging_df(file_path: str | Path) -> pd.DataFrame:
+    """Read a staged expression HDF5 file or legacy CSV into a DataFrame."""
+    path = Path(file_path)
+    if is_expression_staging_h5(path):
+        with h5py.File(path, 'r') as handle:
+            sample_ids = handle['sample_ids'].asstr()[:].tolist()
+            genes = handle['genes'].asstr()[:].tolist()
+            values = handle['X'][:]
+        return pd.DataFrame(values, index=sample_ids, columns=genes)
+    return pd.read_csv(path, index_col=0)
+
+
+def _write_h5ad_from_staging_h5(
+    staging_path: Path,
+    cell_frac: pd.DataFrame,
+    dataset_info,
+    result_file_path: Path,
+    gep_type: str = 'bulk',
+    compression: Optional[str] = 'gzip',
+    compression_opts=None,
+) -> None:
+    """Stream float32 expression chunks from an HDF5 staging file into an .h5ad."""
+    with h5py.File(staging_path, 'r') as src:
+        staged_ids = pd.Index(src['sample_ids'].asstr()[:].tolist())
+        genes = pd.Index(src['genes'].asstr()[:].tolist())
+
+        if (
+            staged_ids.is_unique
+            and cell_frac.index.is_unique
+            and len(staged_ids) == len(cell_frac)
+            and staged_ids.equals(cell_frac.index)
+        ):
+            src_row_indices = np.arange(len(staged_ids), dtype=np.int64)
+            is_identity_order = True
+        elif (
+            staged_ids.is_unique
+            and cell_frac.index.is_unique
+            and len(staged_ids) == len(cell_frac)
+            and set(cell_frac.index) == set(staged_ids)
+        ):
+            src_row_indices = staged_ids.get_indexer(cell_frac.index).astype(np.int64, copy=False)
+            is_identity_order = False
+        else:
+            print(
+                f'   The shape of simu_bulk_exp: {(len(staged_ids), len(genes))}, '
+                f'the shape of cell_frac: {cell_frac.shape}'
+            )
+            first_staged_mask = ~staged_ids.duplicated(keep='first')
+            unique_staged_ids = staged_ids[first_staged_mask]
+            unique_staged_pos = np.flatnonzero(first_staged_mask)
+            cell_frac = cell_frac[~cell_frac.index.duplicated(keep='first')].copy()
+            intersection_inx = unique_staged_ids.intersection(cell_frac.index, sort=False)
+            print(
+                '   The length of intersections in both cell_frac and simu_bulk_exp: '
+                f'{len(intersection_inx)}'
+            )
+            cell_frac = cell_frac.loc[intersection_inx, :].copy()
+            src_row_indices = unique_staged_pos[
+                unique_staged_ids.get_indexer(intersection_inx)
+            ].astype(np.int64, copy=False)
+            is_identity_order = (
+                len(src_row_indices) == len(staged_ids)
+                and np.array_equal(src_row_indices, np.arange(len(staged_ids), dtype=np.int64))
+            )
+
+        uns = {'cell_types': cell_frac.columns.to_list(), 'dataset_info': dataset_info}
+        var = pd.DataFrame(index=genes, columns=[f'in_{gep_type}'])
+        var[f'in_{gep_type}'] = 1
+
+        n_out = len(cell_frac)
+        n_genes = len(genes)
+        result_path = Path(result_file_path)
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = result_path.with_name(f'{result_path.name}.tmp')
+        try:
+            write_kwargs = {'compression': compression}
+            if compression_opts is not None:
+                write_kwargs['compression_opts'] = compression_opts
+            AnnData(X=None, obs=cell_frac, uns=uns, var=var).write_h5ad(
+                filename=tmp_path, **write_kwargs
+            )
+            with h5py.File(tmp_path, 'r+') as dst:
+                ds_kwargs: Dict[str, Any] = {'shape': (n_out, n_genes), 'dtype': 'float32'}
+                if n_out > 0 and n_genes > 0:
+                    ds_kwargs['chunks'] = (min(256, n_out), n_genes)
+                    if compression is not None:
+                        ds_kwargs['compression'] = compression
+                        if compression_opts is not None:
+                            ds_kwargs['compression_opts'] = compression_opts
+                x_out = dst.create_dataset('X', **ds_kwargs)
+                x_out.attrs['encoding-type'] = 'array'
+                x_out.attrs['encoding-version'] = '0.2.0'
+
+                if n_out > 0 and n_genes > 0:
+                    src_x = src['X']
+                    rows_per_chunk = max(1, _H5AD_STREAM_BUDGET_BYTES // max(1, n_genes * 4))
+                    for start in range(0, n_out, rows_per_chunk):
+                        end = min(start + rows_per_chunk, n_out)
+                        if is_identity_order:
+                            x_out[start:end, :] = src_x[start:end, :]
+                        else:
+                            batch_idx = src_row_indices[start:end]
+                            unique_src, inverse = np.unique(batch_idx, return_inverse=True)
+                            x_out[start:end, :] = src_x[unique_src, :][inverse]
+                dst.flush()
+            tmp_path.replace(result_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+
 def create_h5ad_dataset(simulated_bulk_exp_file_path, cell_fraction_file_path: str | Path | pd.DataFrame,
                         dataset_info, result_file_path: str | Path,
-                        filtering: bool = False, merge_t_cell: bool = False, gep_type='bulk'):
+                        filtering: bool = False, merge_t_cell: bool = False, gep_type='bulk',
+                        compression: Optional[str] = 'gzip', compression_opts=None):
     """
     create .h5ad file according to cell fraction and simulated bulk expression profiles
     https://anndata.readthedocs.io/en/latest/index.html
     :param simulated_bulk_exp_file_path: simulated bulk expression profile, samples by genes
-        .csv file or .h5ad file
+        .staging.h5, .csv file or .h5ad file
     :param cell_fraction_file_path: .csv file or a DataFrame, samples by cell types
     :param dataset_info: str
     :param result_file_path:
     :param filtering: if filtered by marker ratio
     :param merge_t_cell: whether merge the cell fraction of CD8 T and CD4 T cells
     :param gep_type: bulk (mixture contains >= 2 cell types) / sct (single cell type)
+    :param compression: HDF5 compression codec for output .h5ad (default: 'gzip')
+    :param compression_opts: Optional HDF5 compression options (e.g., gzip level)
     :return:
     """
-    try:
-        if filtering:
-            simulated_bulk_exp_file_path = simulated_bulk_exp_file_path.replace('_log2cpm1p.csv',
-                                                                                '_log2cpm1p_filtered.csv')
-            if cell_fraction_file_path is str or isinstance(cell_fraction_file_path, Path):
-                cell_fraction_file_path = str(cell_fraction_file_path).replace('.csv', '_filtered.csv')
-        simu_bulk_exp_raw = read_df(simulated_bulk_exp_file_path)
-    except UnicodeDecodeError:
-        simu_bulk_exp_raw = read_h5ad(simulated_bulk_exp_file_path)
-    if cell_fraction_file_path is str or isinstance(cell_fraction_file_path, Path):
+    if filtering:
+        simulated_bulk_exp_file_path = str(simulated_bulk_exp_file_path).replace(
+            '_log2cpm1p.csv', '_log2cpm1p_filtered.csv'
+        )
+        if isinstance(cell_fraction_file_path, (str, Path)):
+            cell_fraction_file_path = str(cell_fraction_file_path).replace('.csv', '_filtered.csv')
+
+    if isinstance(cell_fraction_file_path, (str, Path)):
         cell_frac = read_df(cell_fraction_file_path)
     elif isinstance(cell_fraction_file_path, pd.DataFrame):
         cell_frac = cell_fraction_file_path
@@ -389,6 +590,23 @@ def create_h5ad_dataset(simulated_bulk_exp_file_path, cell_fraction_file_path: s
         if 'T Cells' not in cell_frac.columns:
             cell_frac['T Cells'] = cell_frac.loc[:, ['CD4 T', 'CD8 T']].sum(axis=1)
         cell_frac.drop(columns=['CD4 T', 'CD8 T'], inplace=True)
+
+    if is_expression_staging_h5(simulated_bulk_exp_file_path):
+        _write_h5ad_from_staging_h5(
+            staging_path=Path(simulated_bulk_exp_file_path),
+            cell_frac=cell_frac,
+            dataset_info=dataset_info,
+            result_file_path=Path(result_file_path),
+            gep_type=gep_type,
+            compression=compression,
+            compression_opts=compression_opts,
+        )
+        return
+
+    try:
+        simu_bulk_exp_raw = read_df(simulated_bulk_exp_file_path)
+    except UnicodeDecodeError:
+        simu_bulk_exp_raw = read_h5ad(simulated_bulk_exp_file_path)
     sample_list = cell_frac.index.to_list()
     # cell_frac.index = cell_frac.index.astype(str)
     uns = {'cell_types': cell_frac.columns.to_list(),
@@ -407,7 +625,7 @@ def create_h5ad_dataset(simulated_bulk_exp_file_path, cell_fraction_file_path: s
         print(f'   The shape of simu_bulk_exp: {simu_bulk_exp.shape}, the shape of cell_frac: {cell_frac.shape}')
         cell_frac = cell_frac[~cell_frac.index.duplicated(keep='first')].copy()
         simu_bulk_exp = simu_bulk_exp[~simu_bulk_exp.index.duplicated(keep='first')].copy()
-        intersection_inx = [i for i in simu_bulk_exp.index if i in cell_frac.index]
+        intersection_inx = simu_bulk_exp.index.intersection(cell_frac.index, sort=False)
         print(f'   The length of intersections in both cell_frac and simu_bulk_exp: {len(intersection_inx)}')
         cell_frac = cell_frac.loc[intersection_inx, :].copy()
         simu_bulk_exp = simu_bulk_exp.loc[intersection_inx, :].copy()
@@ -415,8 +633,11 @@ def create_h5ad_dataset(simulated_bulk_exp_file_path, cell_fraction_file_path: s
         var = pd.DataFrame(index=simu_bulk_exp.columns, columns=[f'in_{gep_type}'])
         var[f'in_{gep_type}'] = 1
         adata = AnnData(X=simu_bulk_exp.values.astype('float32'), obs=cell_frac, uns=uns,
-                        var=var, dtype=np.dtype('float32'))
-        adata.write_h5ad(filename=Path(result_file_path), compression='gzip')
+                        var=var)
+        write_kwargs = {'compression': compression}
+        if compression_opts is not None:
+            write_kwargs['compression_opts'] = compression_opts
+        adata.write_h5ad(filename=Path(result_file_path), **write_kwargs)
     else:
         raise KeyError('simu_bulk_exp and cell_frac file should have same sample order')
 
@@ -927,8 +1148,7 @@ def _prepare_class_sampling_tasks(
     if class_by not in obs_df.columns:
         raise KeyError(f'Column "{class_by}" not found in obs_df.')
 
-    if random_seed is not None:
-        np.random.seed(random_seed)
+    rng = np.random.RandomState(random_seed) if random_seed is not None else np.random.default_rng()
 
     tasks = []
     sampling_info = []
@@ -936,7 +1156,7 @@ def _prepare_class_sampling_tasks(
         n_cells_original = len(group)
         cell_ids = group.index.to_list()
         if max_cells_per_class is not None and n_cells_original > max_cells_per_class:
-            sampled_indices = np.random.choice(
+            sampled_indices = rng.choice(
                 n_cells_original,
                 size=max_cells_per_class,
                 replace=False,
@@ -1056,4 +1276,4 @@ def _compute_single_distance_matrix(X_subset: np.ndarray) -> np.ndarray:
 
 def get_available_threads(requested: int) -> int:
     """Get available thread count."""
-    return min(multiprocessing.cpu_count() - 2, requested)
+    return min(mp.cpu_count() - 2, requested)

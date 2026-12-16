@@ -471,7 +471,7 @@ def _assign_nearest_bulk_samples_for_sct_cells(
             sct_sq = np.einsum("ij,ij->i", sct_tpm, sct_tpm)
             with np.errstate(over='raise', invalid='raise'):
                 try:
-                    dot = np.einsum("ij,kj->ik", sct_tpm, candidate_tpm, dtype=np.float64, optimize=True)
+                    dot = sct_tpm @ candidate_tpm.T
                 except FloatingPointError as exc:
                     raise ValueError(
                         f'Failed donor matching for SCT cell type {sct_ct!r} because the TPM matrix contains '
@@ -509,30 +509,24 @@ def _impute_batch(
     sct_weight = np.float32(1.0 - bulk_weight)
     bulk_weight = np.float32(bulk_weight)
 
-    for bulk_idx in np.unique(bulk_idx_batch).tolist():
-        rows = np.flatnonzero(bulk_idx_batch == bulk_idx)
-        if rows.size == 0:
-            continue
-        bulk_vec = bulk_tpm[bulk_idx].astype(np.float32, copy=False)
-        include_rows = rows[included_batch[rows] == 1]
-        if include_rows.size > 0:
-            averaged = sct_weight * tpm_batch[include_rows, :] + bulk_weight * bulk_vec[None, :]
-            out_tpm[include_rows, :] = averaged.astype(np.float32, copy=False)
+    include_rows = np.flatnonzero(included_batch == 1)
+    if include_rows.size > 0:
+        matched_bulk = bulk_tpm[bulk_idx_batch[include_rows]].astype(np.float32, copy=False)
+        averaged = sct_weight * tpm_batch[include_rows, :] + bulk_weight * matched_bulk
+        out_tpm[include_rows, :] = averaged.astype(np.float32, copy=False)
 
-        zero_guided_rows = rows[included_batch[rows] != 1]
-        if zero_guided_rows.size == 0:
-            continue
-
-        bulk_nonzero = bulk_vec > eps
-        impute_mask = mask0[zero_guided_rows, :] & bulk_nonzero[None, :]
-        added_before = (bulk_vec[None, :] * impute_mask).sum(axis=1).astype(np.float32)
+    zero_guided_rows = np.flatnonzero(included_batch != 1)
+    if zero_guided_rows.size > 0:
+        matched_bulk = bulk_tpm[bulk_idx_batch[zero_guided_rows]].astype(np.float32, copy=False)
+        impute_mask = mask0[zero_guided_rows, :] & (matched_bulk > eps)
+        added_before = (matched_bulk * impute_mask).sum(axis=1).astype(np.float32)
         added_before_per_row[zero_guided_rows] = added_before
 
         cap_scale = np.ones_like(added_before, dtype=np.float32)
         over_cap = added_before > threshold_total
         if np.any(over_cap):
             cap_scale[over_cap] = threshold_total / added_before[over_cap]
-        adjusted_bulk = bulk_vec[None, :] * cap_scale[:, None]
+        adjusted_bulk = matched_bulk * cap_scale[:, None]
         added_after = (adjusted_bulk * impute_mask).sum(axis=1).astype(np.float32)
         added_after_per_row[zero_guided_rows] = added_after
 

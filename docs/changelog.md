@@ -4,6 +4,55 @@ This page records notable documentation, workflow, and implementation changes in
 `SimuTME`. Use it to track recent updates and to find the files and behaviors
 that changed on a given date.
 
+## December 16, 2026
+
+### v0.6.0 — Packaging, Correctness, Performance, and Architecture Refactor
+
+#### Phase 1 — Correctness & Packaging
+- Fixed `str` / `Path` handling in `create_h5ad_dataset` and `ReadExp.__init__`,
+  and replaced `O(N^2)` sample-ID intersections with `Index.intersection(..., sort=False)`.
+- Removed deprecated `AnnData(..., dtype=...)`, duplicate `multiprocessing`
+  imports, and CLI `FutureWarning` suppression.
+- Replaced nondeterministic set-intersection PCA gene ordering with deterministic
+  insertion-order preservation, added a finite default `max_attempts` cap in
+  `segment_sampling`, and registered `atexit` cleanup in
+  `nneighbors_shared_memory.worker_init`.
+- Moved the CLI entrypoint to `simutme.cli:main` with `[project.scripts]`
+  (`simutme`), kept `src/main_simu_bulk.py` as a compatibility shim, filled in
+  package metadata, relaxed `anndata` to `>=0.12.0,<0.13.0`, declared `h5py`
+  explicitly, and moved `scienceplots` to optional `plot` dependencies.
+
+#### Phase 2 — High-ROI Simulation Speedups
+- Replaced `"%.17g"` CSV intermediate expression staging with chunked `float32`
+  HDF5 staging (`*.staging.h5` with `lzf` compression) and bounded-RAM streamed
+  `.h5ad` finalization while preserving automatic fallback resume for existing
+  legacy `_log2cpm1p.csv` runs and parallel checkpoint verification.
+- Pre-indexed `obs_df`, `cell_id -> matrix_idx`, dataset/patient pools, and
+  full-pool flags once inside `nneighbors_shared_memory.WorkerSamplingIndex`.
+- Vectorized SCT expression aggregation, replaced the inner loop in eager bulk
+  aggregation with `np.add.reduceat`, simplified log-normal noise generation to
+  `np.exp2(rng.normal(...))`, and vectorized `sampling.py` and
+  `SingleCellTypeGEPGenerator._generate_negative_fractions`.
+- Cached reference distance quantile thresholds and added dual/Gram
+  eigendecomposition (`_fit_wide_pca`) for wide subgroup PCA in `filtering.py`;
+  switched `sample_diversity.py` to `backed="r"` chunked column slicing; and
+  replaced `np.einsum` with direct BLAS matmul plus vectorized `_impute_batch`
+  in `sct_imputation.py`.
+
+#### Phase 3 — Maintainability & Architecture Cleanup
+- Consolidated all workflow modules and `_workflow_*.py` helpers into the
+  `simutme.workflow` package (`workflow_config.py`, `workflow_sct.py`,
+  `workflow_mixed.py`, `workflow_legacy.py`, `artifacts.py`,
+  `config_helpers.py`, `pca_helpers.py`, `post_gep.py`, `reporting.py`) with
+  full backward-compatible re-exports in `simutme.workflow` and legacy module
+  aliases in `simutme`.
+- Extracted expression aggregation (`simulation/aggregation.py`),
+  staging/checkpointing (`simulation/staging.py`), and legacy filtering
+  (`simulation/legacy_filtering.py`) out of `BulkGEPGenerator` in
+  `simulation/simulator.py` into shared, composable modules.
+- Migrated remaining global `np.random` / `np.random.seed` callers to explicit
+  local `np.random.Generator` / `RandomState` streams using `sampling_seeds.py`.
+
 ## December 14, 2026
 
 ### Refilter cached Mixed profiles for output-marker retention

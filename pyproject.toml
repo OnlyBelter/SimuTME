@@ -1,7 +1,7 @@
 [project]
 name = "simutme"
-version = "0.5.0"
-description = ""
+version = "0.6.0"
+description = "Single-cell-based tumor microenvironment bulk RNA-seq simulator"
 authors = [
     {name = "OnlyBelter",email = "onlybelter@outlook.com"}
 ]
@@ -11,15 +11,23 @@ dependencies = [
     "pandas (>=2.3.3,<3.0.0)",
     "pyyaml (>=6.0.0,<7.0.0)",
     "joblib (>=1.4.0,<2.0.0)",
-    "scienceplots (>=2.2.0,<3.0.0)",
     "scanpy (>=1.11.5,<2.0.0)",
     "tqdm (>=4.66.0,<5.0.0)",
     "dirichlet (>=1.0.0,<2.0.0)",
     "numpy (>=1.26,<2.3)",
     "scipy (>=1.12,<1.16)",
-    "anndata==0.12.16",
+    "anndata (>=0.12.0,<0.13.0)",
+    "h5py (>=3.10.0,<4.0.0)",
     "google-crc32c (>=1.5,<2.0)",
 ]
+
+[project.optional-dependencies]
+plot = [
+    "scienceplots (>=2.2.0,<3.0.0)",
+]
+
+[project.scripts]
+simutme = "simutme.cli:main"
 
 [tool.poetry]
 packages = [{include = "simutme", from = "src"}]

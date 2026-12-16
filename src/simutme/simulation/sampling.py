@@ -318,146 +318,183 @@ def segment_sampling(n_samples: int,
                          Samples violating this are rejected.
     """
     n_cell_types = len(cell_types)
-    valid_samples = []
-    attempts = 0
     random = np.random if rng is None else rng
+    is_generator = isinstance(random, np.random.Generator)
+    effective_max_attempts = (
+        max(100_000, n_samples * 10000) if max_attempts is None else int(max_attempts)
+    )
 
-    # We use a loop because of the rejection sampling (cell_prop_prior)
-    while len(valid_samples) < n_samples:
-        attempts += 1
-        if max_attempts is not None and attempts > max_attempts:
+    if n_samples == 0:
+        df = pd.DataFrame(columns=cell_types, dtype=np.float64)
+        df.attrs["segment_sampling_stats"] = {
+            "requested": 0,
+            "attempted": 0,
+            "accepted": 0,
+            "rejected": 0,
+        }
+        return df
+
+    ct_to_col = {ct: idx for idx, ct in enumerate(cell_types)}
+    prior_checks = []
+    impossible_missing_prior = False
+    if cell_prop_prior:
+        for ct, (min_p, max_p) in cell_prop_prior.items():
+            if ct in ct_to_col:
+                prior_checks.append((ct_to_col[ct], float(min_p), float(max_p)))
+            elif not (min_p <= 0.0 <= max_p):
+                impossible_missing_prior = True
+
+    result = np.empty((n_samples, n_cell_types), dtype=np.float64)
+    accepted = 0
+    attempts = 0
+    inv_max_value = 1.0 / float(max_value)
+
+    while accepted < n_samples:
+        remaining_attempts = effective_max_attempts - attempts
+        if remaining_attempts <= 0:
             raise RuntimeError(
-                f"Segment fraction prior sampling accepted {len(valid_samples)}/{n_samples} "
-                f"proposals after {max_attempts} attempts. Check the configured "
+                f"Segment fraction prior sampling accepted {accepted}/{n_samples} "
+                f"proposals after {effective_max_attempts} attempts. Check the configured "
                 "cell_prop_prior or predicted maximum caps."
             )
-        # 1. Generate fragments using iterative subtraction
-        # This logic mimics the original: pick a random chunk of the *current remainder*
-        frag_for_one_sample = []
-        current_max = max_value
+        needed = n_samples - accepted
+        batch_size = needed if not cell_prop_prior else min(max(needed, 64), remaining_attempts)
+        batch_size = min(batch_size, remaining_attempts)
 
-        for _ in range(n_cell_types - 1):
-            if current_max > 1:
-                # Random integer between 0 and current_max
-                _frag = (
-                    random.integers(0, current_max)
-                    if isinstance(random, np.random.Generator)
-                    else random.randint(0, current_max)
-                )
-                current_max -= _frag
-                frag_for_one_sample.append(_frag)
-            else:
-                frag_for_one_sample.append(0)
-
-        # The last one gets the rest
-        frag_for_one_sample.append(current_max)
-        assert np.sum(frag_for_one_sample) == max_value
-
-        # Normalize to 0-1
-        fractions = np.array(frag_for_one_sample) / max_value
-
-        # Shuffle to ensure the "first" cell type isn't always the largest
-        random.shuffle(fractions)
-
-        # Map to cell types
-        sample_dict = dict(zip(cell_types, fractions))
-
-        # 2. Check Priors (Rejection Sampling)
-        is_valid = True
-        if cell_prop_prior:
-            for ct, (min_p, max_p) in cell_prop_prior.items():
-                val = sample_dict.get(ct, 0)
-                if not (min_p <= val <= max_p):
-                    is_valid = False
+        if n_cell_types == 1:
+            fractions = np.ones((batch_size, 1), dtype=np.float64)
+        else:
+            frags = np.zeros((batch_size, n_cell_types), dtype=np.int64)
+            current_max = np.full(batch_size, max_value, dtype=np.int64)
+            for col in range(n_cell_types - 1):
+                active = current_max > 1
+                if not active.any():
                     break
+                active_max = current_max[active]
+                draws = (
+                    random.integers(0, active_max)
+                    if is_generator
+                    else random.randint(0, active_max)
+                )
+                frags[active, col] = draws
+                current_max[active] -= draws
+            frags[:, -1] = current_max
+            fractions = frags * inv_max_value
+            keys = (
+                random.random((batch_size, n_cell_types))
+                if is_generator
+                else random.rand(batch_size, n_cell_types)
+            )
+            order = np.argsort(keys, axis=1)
+            fractions = np.take_along_axis(fractions, order, axis=1)
 
-        if is_valid:
-            valid_samples.append(sample_dict)
+        if impossible_missing_prior:
+            valid_idx = np.empty(0, dtype=np.int64)
+        elif prior_checks:
+            valid_mask = np.ones(batch_size, dtype=bool)
+            for col_idx, min_p, max_p in prior_checks:
+                col_vals = fractions[:, col_idx]
+                valid_mask &= (col_vals >= min_p) & (col_vals <= max_p)
+            valid_idx = np.flatnonzero(valid_mask)
+        else:
+            valid_idx = np.arange(batch_size, dtype=np.int64)
+
+        if len(valid_idx) >= needed:
+            take_idx = valid_idx[:needed]
+            result[accepted:n_samples] = fractions[take_idx]
+            attempts += int(take_idx[-1]) + 1
+            accepted = n_samples
+        else:
+            if len(valid_idx) > 0:
+                result[accepted:accepted + len(valid_idx)] = fractions[valid_idx]
+                accepted += len(valid_idx)
+            attempts += batch_size
 
     index = [f"{sample_prefix}_{i + 1}" for i in range(n_samples)]
-    df = pd.DataFrame(valid_samples, index=index, columns=cell_types)
+    df = pd.DataFrame(result, index=index, columns=cell_types)
     df = df.round(4)
     df.attrs["segment_sampling_stats"] = {
         "requested": n_samples,
         "attempted": attempts,
-        "accepted": len(valid_samples),
-        "rejected": attempts - len(valid_samples),
+        "accepted": accepted,
+        "rejected": attempts - accepted,
     }
     return df
 
 
+def _draw_uniform(random, shape):
+    if isinstance(random, np.random.Generator):
+        return random.random(shape)
+    return random.rand(*shape)
+
+
+def _draw_integers(random, low, high, size=None):
+    if isinstance(random, np.random.Generator):
+        return random.integers(low, high, size=size)
+    return random.randint(low, high, size=size)
+
+
 def seg_random_sampling(n_samples: int,
                         cell_types: List[str],
-                        sample_prefix: str = 'seg_random') -> pd.DataFrame:
+                        sample_prefix: str = 'seg_random',
+                        rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None) -> pd.DataFrame:
     """
     Generate fractions by combining a dominant segment with random sampling.
-    Uses np.random.rand() as requested.
     """
     n_cell_types = len(cell_types)
-    all_samples = []
-
-    for _ in range(n_samples):
-        # 1. Generate the first (dominant) segment
-        first_segment = np.random.rand()
-
-        # 2. Generate others using random uniform
-        others_fraction = np.random.rand(n_cell_types - 1)
-
-        # 3. Scale others to sum to (1 - first_segment)
-        if others_fraction.sum() == 0:
-            others_fraction = np.ones(n_cell_types - 1)  # Avoid div by zero
-
-        others_fraction = others_fraction / others_fraction.sum() * (1 - first_segment)
-
-        # 4. Combine
-        frag_for_one_sample = np.concatenate(([first_segment], others_fraction))
-
-        # 5. Final check to ensure sum is 1 (handling float precision)
-        frag_for_one_sample = frag_for_one_sample / frag_for_one_sample.sum()
-
-        # 6. Shuffle
-        np.random.shuffle(frag_for_one_sample)
-
-        all_samples.append(dict(zip(cell_types, frag_for_one_sample)))
+    if n_samples == 0:
+        return pd.DataFrame(columns=cell_types, dtype=np.float64)
+    random = np.random if rng is None else rng
+    if n_cell_types == 1:
+        fracs = np.ones((n_samples, 1), dtype=np.float64)
+    else:
+        first_segment = _draw_uniform(random, (n_samples, 1))
+        others = _draw_uniform(random, (n_samples, n_cell_types - 1))
+        others_sum = others.sum(axis=1, keepdims=True)
+        zero_others = others_sum[:, 0] == 0
+        if np.any(zero_others):
+            others[zero_others] = 1.0
+            others_sum[zero_others] = float(n_cell_types - 1)
+        others = others / others_sum * (1.0 - first_segment)
+        fracs = np.concatenate((first_segment, others), axis=1)
+        fracs /= fracs.sum(axis=1, keepdims=True)
+        order = np.argsort(_draw_uniform(random, (n_samples, n_cell_types)), axis=1)
+        fracs = np.take_along_axis(fracs, order, axis=1)
 
     index = [f"{sample_prefix}_{i + 1}" for i in range(n_samples)]
-    df = pd.DataFrame(all_samples, index=index, columns=cell_types)
+    df = pd.DataFrame(fracs, index=index, columns=cell_types)
     return df.round(4)
 
 
 def uni_random_sampling(n_samples: int,
                     cell_types: List[str],
                     sample_prefix: str = 's_random',
-                    fixed_range: Optional[Dict[str, tuple]] = None) -> pd.DataFrame:
+                    fixed_range: Optional[Dict[str, tuple]] = None,
+                    rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None) -> pd.DataFrame:
     """
-    Generate pure random cell fractions using np.random.rand().
+    Generate pure random cell fractions.
     """
     n_cell_types = len(cell_types)
-    all_samples = []
+    if n_samples == 0:
+        return pd.DataFrame(columns=cell_types, dtype=np.float64)
+    random = np.random if rng is None else rng
+    if fixed_range is None:
+        fracs = _draw_uniform(random, (n_samples, n_cell_types))
+    else:
+        fracs = np.empty((n_samples, n_cell_types), dtype=np.float64)
+        for col_idx, ct in enumerate(cell_types):
+            low, high = fixed_range.get(ct, (0, 100))
+            fracs[:, col_idx] = _draw_integers(random, low, high, size=n_samples) / 100.0
 
-    for _ in range(n_samples):
-        if fixed_range is None:
-            # Standard random: Uniform(0,1) then normalize
-            fracs = np.random.rand(n_cell_types)
-        else:
-            # Constrained random
-            fracs = []
-            for ct in cell_types:
-                low, high = fixed_range.get(ct, (0, 100))
-                # Assuming range is 0-100 integer based on original code context
-                val = np.random.randint(low, high) / 100.0
-                fracs.append(val)
-            fracs = np.array(fracs)
-
-        # Normalize to sum to 1
-        if fracs.sum() == 0:
-            fracs = np.ones(n_cell_types)
-        fracs = fracs / fracs.sum()
-
-        all_samples.append(dict(zip(cell_types, fracs)))
+    row_sums = fracs.sum(axis=1, keepdims=True)
+    zero_rows = row_sums[:, 0] == 0
+    if np.any(zero_rows):
+        fracs[zero_rows] = 1.0
+        row_sums[zero_rows] = float(n_cell_types)
+    fracs /= row_sums
 
     index = [f"{sample_prefix}_{i + 1}" for i in range(n_samples)]
-    df = pd.DataFrame(all_samples, index=index, columns=cell_types)
+    df = pd.DataFrame(fracs, index=index, columns=cell_types)
     return df.round(4)
 
 
@@ -516,7 +553,8 @@ def dirichlet_sampling(n_samples: int,
 
 def sparse_random_sampling(n_samples: int,
                            cell_types: List[str],
-                           sample_prefix: str = 'sparse') -> pd.DataFrame:
+                           sample_prefix: str = 'sparse',
+                           rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None) -> pd.DataFrame:
     """
     Generate sparse cell fractions as described in the Scaden method (K. Menden, et al., Sci Adv 6, eaba2619, 2020).
 
@@ -524,45 +562,36 @@ def sparse_random_sampling(n_samples: int,
     1. For each sample, randomly determine a number of cell types to be ABSENT.
        (Constraint: At least one cell type must remain present).
     2. Randomly select which specific cell types are absent.
-    3. Generate random fractions (np.random.rand) for the remaining (present) cell types.
+    3. Generate random fractions for the remaining (present) cell types.
     4. Normalize to sum to 1.
 
     Args:
         n_samples: Total number of samples.
         cell_types: List of cell type names.
         sample_prefix: Prefix for sample index.
+        rng: Optional random generator.
 
     Returns:
         pd.DataFrame: Samples x Cell Types (with many zeros).
     """
     n_cell_types = len(cell_types)
-    all_samples = []
+    if n_samples == 0:
+        return pd.DataFrame(columns=cell_types, dtype=np.float64)
 
-    for _ in range(n_samples):
-        # 1. Determine how many cell types to KEEP (Present)
-        # The text says "random number... selected to be absent", with "at least one... constituting the sample".
-        # So, n_keep can range from 1 to n_cell_types.
-        n_keep = np.random.randint(1, n_cell_types + 1)
-
-        # 2. Select which specific cell types to KEEP
-        # replace=False ensures we pick unique indices
-        keep_indices = np.random.choice(n_cell_types, size=n_keep, replace=False)
-
-        # 3. Generate random fractions for the kept types
-        # Using np.random.rand() as requested
-        present_fracs = np.random.rand(n_keep)
-
-        # 4. Normalize to sum to 1
-        present_fracs = present_fracs / present_fracs.sum()
-
-        # 5. Construct the full vector (zeros for absent types)
-        full_vector = np.zeros(n_cell_types)
-        full_vector[keep_indices] = present_fracs
-
-        all_samples.append(dict(zip(cell_types, full_vector)))
+    random = np.random if rng is None else rng
+    n_keep = _draw_integers(random, 1, n_cell_types + 1, size=n_samples)
+    perm = np.argsort(_draw_uniform(random, (n_samples, n_cell_types)), axis=1)
+    keep_mask = perm < n_keep[:, None]
+    fracs = _draw_uniform(random, (n_samples, n_cell_types)) * keep_mask
+    row_sums = fracs.sum(axis=1, keepdims=True)
+    zero_rows = row_sums[:, 0] == 0
+    if np.any(zero_rows):
+        fracs[zero_rows] = keep_mask[zero_rows].astype(np.float64)
+        row_sums[zero_rows] = n_keep[zero_rows, None].astype(np.float64)
+    fracs /= row_sums
 
     index = [f"{sample_prefix}_{i + 1}" for i in range(n_samples)]
-    df = pd.DataFrame(all_samples, index=index, columns=cell_types)
+    df = pd.DataFrame(fracs, index=index, columns=cell_types)
     return df.round(4)
 
 
@@ -654,17 +683,20 @@ def generate_cell_fraction(sampling_method: Union[str, List[str]],
         elif method == 'seg_random':
             df = seg_random_sampling(n_samples=n_count,
                                      sample_prefix=current_prefix,
-                                     cell_types=cell_type_with_subtype)
+                                     cell_types=cell_type_with_subtype,
+                                     rng=rng)
 
         elif method == 'sparse':
             df = sparse_random_sampling(n_samples=n_count,
                                         cell_types=cell_type_with_subtype,
-                                        sample_prefix=current_prefix)
+                                        sample_prefix=current_prefix,
+                                        rng=rng)
 
         elif method == 'random':
             df = uni_random_sampling(n_samples=n_count,
                                      cell_types=cell_type_with_subtype,
-                                     sample_prefix=current_prefix)
+                                     sample_prefix=current_prefix,
+                                     rng=rng)
 
         elif method == 'dirichlet':
             df = dirichlet_sampling(n_samples=n_count,

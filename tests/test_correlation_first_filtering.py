@@ -662,7 +662,7 @@ def test_filtered_segment_prior_is_saved_in_cache_identity(workflow_case):
 def test_workflow_rejects_incompatible_outputs(workflow_case, change, resume):
     config, params, source_file, _ = workflow_case
     output = workflow.run_bulk_simulation("target", params, config)
-    artifact = Path(output).with_suffix(".csv") if resume else Path(output)
+    artifact = Path(output).with_suffix(".staging.h5") if resume else Path(output)
     before = artifact.read_bytes()
     if resume:
         Path(output).unlink()

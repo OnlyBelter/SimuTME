@@ -12,8 +12,8 @@ import numpy as np
 import pandas as pd
 
 if TYPE_CHECKING:
-    from .simulation.filtering import FixedGeneFilter
-    from .workflow import ResolvedGEPFilteringParams, ResolvedGeneFilteringParams
+    from ..simulation.filtering import FixedGeneFilter
+    from .workflow_config import ResolvedGEPFilteringParams, ResolvedGeneFilteringParams
 
 
 def _write_statistics_summary(path, dataset_name, generation, generator,

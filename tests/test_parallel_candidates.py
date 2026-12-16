@@ -16,6 +16,7 @@ import simutme.workflow as workflow
 from simutme.simulation.filtering import FixedGeneFilter
 from simutme.simulation.sampling import generate_cell_fraction
 from simutme.simulation.simulator import BulkGEPGenerator, GEPGenerationConfig
+from simutme.utility import read_expression_staging_df
 from simutme.workflow import SimuConfig, _resolve_parallel_candidate_settings
 from tests.test_correlation_first_filtering import gep_params
 
@@ -166,8 +167,12 @@ def test_parallel_workers_produce_identical_ordered_outputs(setup_parallel, meth
     second, second_config = setup_parallel("two", workers=2, method=method, quantiles=quantiles)
     first.generate_gep(first_config)
     second.generate_gep(second_config)
+    pd.testing.assert_frame_equal(
+        read_expression_staging_df(first.generated_bulk_gep_staging_fp),
+        read_expression_staging_df(second.generated_bulk_gep_staging_fp),
+    )
+    assert not first.generated_bulk_gep_csv_fp.exists()
     for first_path, second_path in [
-        (first.generated_bulk_gep_csv_fp, second.generated_bulk_gep_csv_fp),
         (first.generated_cell_fraction_fp, second.generated_cell_fraction_fp),
         (first.sampled_sc_cell_id_file_path, second.sampled_sc_cell_id_file_path),
     ]:
@@ -204,8 +209,11 @@ def test_parallel_dirichlet_is_stable_across_worker_counts(setup_parallel):
     first.generate_gep(first_config)
     second.generate_gep(second_config)
 
+    pd.testing.assert_frame_equal(
+        read_expression_staging_df(first.generated_bulk_gep_staging_fp),
+        read_expression_staging_df(second.generated_bulk_gep_staging_fp),
+    )
     for first_path, second_path in (
-        (first.generated_bulk_gep_csv_fp, second.generated_bulk_gep_csv_fp),
         (first.generated_cell_fraction_fp, second.generated_cell_fraction_fp),
         (first.sampled_sc_cell_id_file_path, second.sampled_sc_cell_id_file_path),
     ):
@@ -272,8 +280,11 @@ def test_parallel_subgroup_filtering_is_stable_across_worker_counts(
     first.generate_gep(first_config)
     second.generate_gep(second_config)
 
+    pd.testing.assert_frame_equal(
+        read_expression_staging_df(first.generated_bulk_gep_staging_fp),
+        read_expression_staging_df(second.generated_bulk_gep_staging_fp),
+    )
     for first_path, second_path in (
-        (first.generated_bulk_gep_csv_fp, second.generated_bulk_gep_csv_fp),
         (first.generated_cell_fraction_fp, second.generated_cell_fraction_fp),
         (first.sampled_sc_cell_id_file_path, second.sampled_sc_cell_id_file_path),
     ):
@@ -375,8 +386,8 @@ def test_parallel_resume_after_committed_batch(setup_parallel, monkeypatch, meth
     resumed, resumed_config = setup_parallel("resume", workers=1, method=method, quantiles=quantiles)
     resumed.generate_gep(resumed_config)
     pd.testing.assert_frame_equal(
-        pd.read_csv(baseline.generated_bulk_gep_csv_fp),
-        pd.read_csv(resumed.generated_bulk_gep_csv_fp),
+        read_expression_staging_df(baseline.generated_bulk_gep_staging_fp),
+        read_expression_staging_df(resumed.generated_bulk_gep_staging_fp),
     )
     pd.testing.assert_frame_equal(
         pd.read_csv(baseline.generated_cell_fraction_fp),
@@ -411,8 +422,8 @@ def test_parallel_subgroup_resume_reuses_batch_reference(setup_parallel, monkeyp
     resumed, resumed_config = setup_parallel("subgroup-resume", workers=1, **options)
     resumed.generate_gep(resumed_config)
     pd.testing.assert_frame_equal(
-        pd.read_csv(baseline.generated_bulk_gep_csv_fp),
-        pd.read_csv(resumed.generated_bulk_gep_csv_fp),
+        read_expression_staging_df(baseline.generated_bulk_gep_staging_fp),
+        read_expression_staging_df(resumed.generated_bulk_gep_staging_fp),
     )
     pd.testing.assert_frame_equal(
         pd.read_csv(baseline.generated_cell_fraction_fp),
@@ -467,8 +478,8 @@ def test_cancer_specific_overrides_support_parallel_resume_and_identity(setup_pa
     resumed, resumed_config = setup_parallel("type-resume", workers=1, **options)
     resumed.generate_gep(resumed_config)
     pd.testing.assert_frame_equal(
-        pd.read_csv(baseline.generated_bulk_gep_csv_fp),
-        pd.read_csv(resumed.generated_bulk_gep_csv_fp),
+        read_expression_staging_df(baseline.generated_bulk_gep_staging_fp),
+        read_expression_staging_df(resumed.generated_bulk_gep_staging_fp),
     )
     assert baseline.gep_filtering_input_n_samples_by_cancer_type == (
         resumed.gep_filtering_input_n_samples_by_cancer_type
@@ -525,7 +536,7 @@ def test_capped_generation_retains_at_most_limit(setup_parallel, workers, target
         == target + generator.gep_discarded_by_cancer_type_limit
         + generator.gep_discarded_by_total_target
     )
-    expression = pd.read_csv(generator.generated_bulk_gep_csv_fp, index_col=0)
+    expression = read_expression_staging_df(generator.generated_bulk_gep_staging_fp)
     fractions = pd.read_csv(generator.generated_cell_fraction_fp, index_col=0)
     selected = pd.read_csv(generator.sampled_sc_cell_id_file_path, index_col=0)
     assert expression.index.equals(fractions.index)
@@ -634,8 +645,11 @@ def test_capped_parallel_is_worker_independent_and_resumable(setup_parallel, mon
         uncapped.generate_gep(uncapped_config)
     resumed, resumed_config = setup_parallel("cap-resume", workers=2, **options)
     resumed.generate_gep(resumed_config)
-    for name in ("generated_bulk_gep_csv_fp", "generated_cell_fraction_fp",
-                 "sampled_sc_cell_id_file_path"):
+    pd.testing.assert_frame_equal(
+        read_expression_staging_df(baseline.generated_bulk_gep_staging_fp),
+        read_expression_staging_df(resumed.generated_bulk_gep_staging_fp),
+    )
+    for name in ("generated_cell_fraction_fp", "sampled_sc_cell_id_file_path"):
         pd.testing.assert_frame_equal(
             pd.read_csv(getattr(baseline, name)), pd.read_csv(getattr(resumed, name))
         )
@@ -650,8 +664,8 @@ def test_parallel_rejects_partial_output_and_changed_seed(setup_parallel):
     changed, changed_config = setup_parallel("partial", seed=43)
     with pytest.raises(ValueError, match="Incompatible filtering metadata"):
         changed.generate_gep(changed_config)
-    with generator.generated_bulk_gep_csv_fp.open("a") as handle:
-        handle.write("partial")
+    with generator.generated_bulk_gep_staging_fp.open("ab") as handle:
+        handle.write(b"partial")
     broken, broken_config = setup_parallel("partial")
     with pytest.raises(ValueError, match="checkpoint or intermediate files"):
         broken.generate_gep(broken_config)

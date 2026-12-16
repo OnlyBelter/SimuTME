@@ -13,19 +13,19 @@ from typing import Any, Dict, List, TYPE_CHECKING
 import numpy as np
 import pandas as pd
 
-from ._workflow_artifacts import (
+from .artifacts import (
     _build_filtered_h5ad_path, _post_gep_rebuild_marker_path,
     _safe_filename, _write_json_atomically,
 )
-from ._workflow_config_helpers import _read_gene_list_file
-from .simulation.filtering import (
+from .config_helpers import _read_gene_list_file
+from ..simulation.filtering import (
     FixedGeneFilter, identity_differs_only_in_cached_refilter_fields, identity_hash,
     normalize_selected, validate_metadata, write_metadata,
 )
-from .utility import get_gene_list_filtered_by_quantile_range, log2_transform
+from ..utility import get_gene_list_filtered_by_quantile_range, log2_transform
 
 if TYPE_CHECKING:
-    from .workflow import ResolvedGeneFilteringParams
+    from .workflow_config import ResolvedGeneFilteringParams
 
 
 def _post_gep_gene_quantile_filter(

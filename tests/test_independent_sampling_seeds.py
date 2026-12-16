@@ -18,6 +18,7 @@ from simutme.simulation.sampling_seeds import resolve_dataset_seed, stream_words
 from simutme.simulation.simu_helper import DatasetType, sample_random, sample_with_neighbors
 from simutme.simulation.simulator import BulkGEPGenerator, GEPGenerationConfig
 from simutme.simulation.simulator_sct import SingleCellTypeGEPGenerator
+from simutme.utility import read_expression_staging_df
 from simutme import workflow
 from tests.test_parallel_candidates import setup_parallel
 
@@ -63,12 +64,9 @@ def serial_factory(tmp_path, monkeypatch):
 
 def _outputs(generator):
     return [
-        pd.read_csv(path, index_col=0)
-        for path in (
-            generator.generated_bulk_gep_csv_fp,
-            generator.generated_cell_fraction_fp,
-            generator.sampled_sc_cell_id_file_path,
-        )
+        read_expression_staging_df(generator._expression_intermediate_fp()),
+        pd.read_csv(generator.generated_cell_fraction_fp, index_col=0),
+        pd.read_csv(generator.sampled_sc_cell_id_file_path, index_col=0),
     ]
 
 
@@ -218,11 +216,11 @@ def test_incomplete_seeded_batch_is_preserved(serial_factory, monkeypatch):
     monkeypatch.setattr(generator, "_save_simulated_bulk_gep", interrupt_during_save)
     with pytest.raises(RuntimeError, match="interrupted"):
         generator.generate_gep(config)
-    before = generator.generated_bulk_gep_csv_fp.read_bytes()
+    before = generator.generated_bulk_gep_staging_fp.read_bytes()
     resumed, resumed_config = serial_factory("incomplete", 7)
     with pytest.raises(ValueError, match="Incomplete serial simulation artifacts"):
         resumed.generate_gep(resumed_config)
-    assert generator.generated_bulk_gep_csv_fp.read_bytes() == before
+    assert generator.generated_bulk_gep_staging_fp.read_bytes() == before
 
 
 def test_seed_provenance_rejects_changed_input_or_seed(tmp_path):
@@ -417,8 +415,8 @@ def test_sct_seeded_profiles_and_resume_match(sct_factory, monkeypatch):
     resumed_selected = pd.read_csv(resumed.sampled_sc_cell_id_file_path, index_col=0)
     baseline_selected.index = resumed_selected.index
     assert_frame_equal(baseline_selected, resumed_selected)
-    baseline_expression = pd.read_csv(baseline.generated_bulk_gep_csv_fp, index_col=0)
-    resumed_expression = pd.read_csv(resumed.generated_bulk_gep_csv_fp, index_col=0)
+    baseline_expression = read_expression_staging_df(baseline.generated_bulk_gep_staging_fp)
+    resumed_expression = read_expression_staging_df(resumed.generated_bulk_gep_staging_fp)
     baseline_expression.index = resumed_expression.index
     assert_frame_equal(baseline_expression, resumed_expression)
     metadata = json.loads(resumed.generated_bulk_gep_fp.with_suffix(".sampling-seed.json").read_text())

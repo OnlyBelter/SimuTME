@@ -9,5 +9,10 @@ from .pub_func import (
     get_distance_matrices_by_class,
     get_neighbor_indices_by_class,
     get_available_threads,
+    is_expression_staging_h5,
+    append_expression_to_h5,
+    read_expression_staging_genes,
+    read_expression_staging_ids,
+    read_expression_staging_df,
 )
 from .read_file import ReadH5AD, ReadExp, read_single_cell_type_dataset

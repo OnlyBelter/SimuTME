@@ -9,8 +9,59 @@ import numpy as np
 import pandas as pd
 from joblib import dump, load
 from sklearn.decomposition import PCA
+from sklearn.utils.extmath import svd_flip
 
 from ..utility import safe_pca_transform
+
+
+def _fit_wide_pca(reference: np.ndarray, n_components) -> PCA:
+    """Fit PCA using dual Gram eigendecomposition when n_samples << n_features."""
+    arr = np.asarray(reference, dtype=np.float64)
+    n_samples, n_features = arr.shape
+    if n_samples >= 2 and n_features >= 4 * n_samples and n_components is not None:
+        mean = arr.mean(axis=0)
+        centered = arr - mean
+        gram = centered @ centered.T
+        eigvals, eigvecs = np.linalg.eigh(gram)
+        eigvals = np.maximum(eigvals[::-1], 0.0)
+        eigvecs = eigvecs[:, ::-1]
+        singular_values = np.sqrt(eigvals)
+        explained_variance = eigvals / (n_samples - 1)
+        total_var = float(explained_variance.sum())
+        if total_var > 0.0 and singular_values[0] > 0.0:
+            explained_variance_ratio = explained_variance / total_var
+            if isinstance(n_components, (float, np.floating)) and 0.0 < float(n_components) < 1.0:
+                ratio_cumsum = np.cumsum(explained_variance_ratio)
+                k = int(np.searchsorted(ratio_cumsum, float(n_components), side="right") + 1)
+                k = min(k, n_samples)
+            elif isinstance(n_components, (int, np.integer)) and not isinstance(n_components, bool):
+                k = int(n_components)
+            else:
+                k = -1
+            if 1 <= k < n_samples and singular_values[k - 1] > 1e-7 * singular_values[0]:
+                u_k = eigvecs[:, :k]
+                s_k = singular_values[:k]
+                components = (u_k.T @ centered) / s_k[:, None]
+                _, components = svd_flip(u_k, components, u_based_decision=False)
+                pca = PCA(n_components=n_components, svd_solver="full", random_state=42)
+                pca.n_samples_ = n_samples
+                pca.n_features_in_ = n_features
+                pca.mean_ = mean
+                pca.components_ = components
+                pca.n_components_ = k
+                pca.explained_variance_ = explained_variance[:k]
+                pca.explained_variance_ratio_ = explained_variance_ratio[:k]
+                pca.singular_values_ = s_k
+                pca.noise_variance_ = float(explained_variance[k:].mean())
+                return pca
+
+    pca = PCA(
+        n_components=n_components,
+        svd_solver="full",
+        random_state=42,
+    )
+    pca.fit(arr)
+    return pca
 
 logger = logging.getLogger(__name__)
 _IDENTITY_MISSING = object()
@@ -545,6 +596,7 @@ class FixedGeneFilter:
         self.mgep_lower_cutoff = None
         self.distance_center = None
         self.reference_distances = None
+        self._distance_quantile_cache = None
         self.mgep_distance_input = self.mgep_distance_kept = 0
         if self.gep.enabled:
             if self.gep.filtering_method not in self.supported_methods:
@@ -687,9 +739,7 @@ class FixedGeneFilter:
     def _select_batch_cancer_type(self, seed=None, cancer_type=None):
         if not self.reference_cancer_type_groups:
             return None
-        self._batch_subgroup_sampler = (
-            np.random if seed is None else np.random.default_rng(seed)
-        )
+        self._batch_subgroup_sampler = np.random.default_rng(seed)
         if cancer_type is not None and cancer_type not in self.reference_cancer_type_groups:
             raise ValueError(f"Unknown GEP reference cancer type: {cancer_type}")
         self.last_sampled_cancer_type = (
@@ -701,7 +751,7 @@ class FixedGeneFilter:
 
     def _sample_subgroup_indices(self, seed=None):
         if not self.reference_cancer_type_groups:
-            sampler = np.random if seed is None else np.random.default_rng(seed)
+            sampler = np.random.default_rng(seed)
             return sampler.choice(
                 self.reference_sample_count,
                 size=min(self.n_subgroup, self.reference_sample_count),
@@ -742,12 +792,7 @@ class FixedGeneFilter:
             if self.gep_filtering_parameters_by_cancer_type is not None
             else {"n_subgroup": self.n_subgroup, "gep_pca_n_components": self.gep.pca_n_components}
         )
-        self.pca = PCA(
-            n_components=type_settings["gep_pca_n_components"],
-            svd_solver="full",
-            random_state=42,
-        )
-        self.pca.fit(reference)
+        self.pca = _fit_wide_pca(reference, type_settings["gep_pca_n_components"])
         self.reference_coordinates = safe_pca_transform(
             self.pca, reference, label="Sampled reference log2(TPM + 1)"
         )
@@ -757,6 +802,7 @@ class FixedGeneFilter:
             ord=self.gep.norm_ord,
             axis=1,
         )
+        self._distance_quantile_cache = None
         self.last_batch_pca_n_components = int(self.pca.n_components_)
         self.last_batch_id = batch_id
         self.last_batch_cancer_type = self.last_sampled_cancer_type
@@ -783,6 +829,18 @@ class FixedGeneFilter:
         self.reference_coordinates = None
         self.distance_center = None
         self.reference_distances = None
+        self._distance_quantile_cache = None
+
+    def _get_distance_thresholds(self, ref_distance):
+        lower, upper = self.gep.gep_filtering_quantile
+        cache_key = (id(ref_distance), lower, upper)
+        cached = getattr(self, "_distance_quantile_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1], cached[2]
+        upper_cutoff = float(np.quantile(ref_distance, upper))
+        lower_cutoff = None if lower is None else float(np.quantile(ref_distance, lower))
+        self._distance_quantile_cache = (cache_key, lower_cutoff, upper_cutoff)
+        return lower_cutoff, upper_cutoff
 
     def distance_from_normalized(self, normalized):
         """Calculate profile distances from selected-gene linear TPM."""
@@ -872,10 +930,10 @@ class FixedGeneFilter:
         try:
             ref_distance = self.prepare_distance_reference()
             sim_distance = self.distance_from_normalized(normalized)
-            lower, upper = self.gep.gep_filtering_quantile
-            mask = sim_distance <= np.quantile(ref_distance, upper)
-            if lower is not None:
-                mask &= sim_distance >= np.quantile(ref_distance, lower)
+            lower_cutoff, upper_cutoff = self._get_distance_thresholds(ref_distance)
+            mask = sim_distance <= upper_cutoff
+            if lower_cutoff is not None:
+                mask &= sim_distance >= lower_cutoff
             self.distance_input += len(normalized)
             self.distance_kept += int(mask.sum())
             logger.info("%s-distance acceptance: %d/%d profiles.",

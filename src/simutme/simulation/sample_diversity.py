@@ -493,85 +493,120 @@ def run_sct_sample_diversity_analysis(
         if not shared_hvg_genes:
             raise ValueError(f"No HVGs were derived from reference dataset: {merged_sc_path}")
 
-    adata = ad.read_h5ad(sct_dataset_file_path)
-    sample_x = _ensure_dense_float32(adata.X)
-    exp_df = pd.DataFrame(sample_x, index=adata.obs_names.astype(str), columns=adata.var_names.astype(str))
-    cell_type_labels = _infer_cell_type_labels(adata.obs)
-
+    adata = ad.read_h5ad(sct_dataset_file_path, backed="r")
     distance_frames: list[pd.DataFrame] = []
     summary_rows: list[dict[str, Any]] = []
     centroid_records: list[pd.Series] = []
+    try:
+        obs_names = adata.obs_names.astype(str)
+        var_names = pd.Index(adata.var_names.astype(str))
+        first_var_mask = ~var_names.duplicated(keep="first")
+        unique_var_names = var_names[first_var_mask]
+        var_name_to_col = {
+            gene: int(pos)
+            for pos, gene in zip(np.flatnonzero(first_var_mask), unique_var_names)
+        }
+        cell_type_labels = _infer_cell_type_labels(adata.obs)
+        cell_type_array = cell_type_labels.to_numpy()
+        n_vars_total = int(adata.n_vars)
+        read_chunk_rows = max(1, (64 * 1024 * 1024) // max(1, n_vars_total * 4))
 
-    for cell_type, sample_ids in cell_type_labels.groupby(cell_type_labels, sort=False).groups.items():
-        cell_type_df = exp_df.loc[list(sample_ids)].copy()
-        if cell_type_df.shape[0] < min_samples_per_cell_type:
-            logger.warning(
-                "Skipping sample diversity analysis for cell type %s in dataset %s: only %d samples (< %d).",
-                cell_type,
-                dataset_name,
-                cell_type_df.shape[0],
-                min_samples_per_cell_type,
-            )
-            continue
+        for cell_type in pd.unique(cell_type_array):
+            row_positions = np.flatnonzero(cell_type_array == cell_type)
+            n_samples_ct = int(row_positions.size)
+            if n_samples_ct < min_samples_per_cell_type:
+                logger.warning(
+                    "Skipping sample diversity analysis for cell type %s in dataset %s: only %d samples (< %d).",
+                    cell_type,
+                    dataset_name,
+                    n_samples_ct,
+                    min_samples_per_cell_type,
+                )
+                continue
 
-        if gene_mode == "hvg":
-            selected_genes = [gene for gene in (shared_hvg_genes or []) if gene in cell_type_df.columns]
+            if gene_mode == "hvg":
+                selected_genes = list(
+                    dict.fromkeys(gene for gene in (shared_hvg_genes or []) if gene in var_name_to_col)
+                )
+                if not selected_genes:
+                    logger.warning(
+                        "Skipping sample diversity analysis for cell type %s in dataset %s: no HVGs are present.",
+                        cell_type,
+                        dataset_name,
+                    )
+                    continue
+            elif gene_mode == "all":
+                selected_genes = unique_var_names.tolist()
+            elif gene_mode == "provided_gene_list":
+                if provided_gene_list is None:
+                    raise ValueError('"provided_gene_list" mode requires a gene list file.')
+                selected_genes = list(
+                    dict.fromkeys(gene for gene in provided_gene_list if gene in var_name_to_col)
+                )
+                if not selected_genes:
+                    raise ValueError(
+                        f"No genes remained after gene selection for cell type {cell_type}."
+                    )
+            else:
+                raise ValueError(f"Unsupported sample diversity gene mode: {gene_mode}")
+
             if not selected_genes:
                 logger.warning(
-                    "Skipping sample diversity analysis for cell type %s in dataset %s: no HVGs are present.",
+                    "Skipping sample diversity analysis for cell type %s in dataset %s: no genes remained after filtering.",
                     cell_type,
                     dataset_name,
                 )
                 continue
-        else:
-            selected_genes = _select_genes_for_cell_type(
-                cell_type_df=cell_type_df,
-                gene_mode=gene_mode,
-                provided_gene_list=provided_gene_list,
-            )
-        current_df = cell_type_df.loc[:, selected_genes].copy()
-        if current_df.columns.has_duplicates:
-            current_df = current_df.loc[:, ~current_df.columns.duplicated()].copy()
-        if current_df.shape[1] == 0:
-            logger.warning(
-                "Skipping sample diversity analysis for cell type %s in dataset %s: no genes remained after filtering.",
-                cell_type,
-                dataset_name,
-            )
-            continue
 
-        centroid = current_df.median(axis=0)
-        distances = _compute_distance_to_centroid(
-            x=current_df.to_numpy(dtype=np.float32, copy=False),
-            centroid=centroid.to_numpy(dtype=np.float32, copy=False),
-            metric=distance_metric,
-        )
+            col_indices = np.fromiter(
+                (var_name_to_col[gene] for gene in selected_genes),
+                dtype=np.int64,
+                count=len(selected_genes),
+            )
+            x_selected = np.empty((n_samples_ct, len(selected_genes)), dtype=np.float32)
+            for start in range(0, n_samples_ct, read_chunk_rows):
+                end = min(start + read_chunk_rows, n_samples_ct)
+                chunk_rows = row_positions[start:end]
+                block = _ensure_dense_float32(adata.X[chunk_rows, :])
+                x_selected[start:end, :] = block[:, col_indices]
 
-        distance_frames.append(
-            pd.DataFrame(
+            centroid_values = np.median(x_selected, axis=0).astype(np.float32, copy=False)
+            centroid = pd.Series(centroid_values, index=selected_genes, name=str(cell_type))
+            distances = _compute_distance_to_centroid(
+                x=x_selected,
+                centroid=centroid_values,
+                metric=distance_metric,
+            )
+
+            sample_ids_ct = obs_names[row_positions]
+            distance_frames.append(
+                pd.DataFrame(
+                    {
+                        "dataset_id": dataset_name,
+                        "cell_type": str(cell_type),
+                        "sample_id": sample_ids_ct,
+                        "distance": distances.astype(float),
+                        "distance_metric": distance_metric,
+                        "n_genes": int(len(selected_genes)),
+                    }
+                )
+            )
+            summary_rows.append(
                 {
                     "dataset_id": dataset_name,
                     "cell_type": str(cell_type),
-                    "sample_id": current_df.index.astype(str),
-                    "distance": distances.astype(float),
-                    "distance_metric": distance_metric,
-                    "n_genes": int(current_df.shape[1]),
+                    "n_samples": n_samples_ct,
+                    "n_genes": int(len(selected_genes)),
+                    "median_distance": float(np.median(distances)),
+                    "mean_distance": float(np.mean(distances)),
+                    "iqr_distance": float(np.percentile(distances, 75) - np.percentile(distances, 25)),
+                    "p90_distance": float(np.percentile(distances, 90)),
                 }
             )
-        )
-        summary_rows.append(
-            {
-                "dataset_id": dataset_name,
-                "cell_type": str(cell_type),
-                "n_samples": int(current_df.shape[0]),
-                "n_genes": int(current_df.shape[1]),
-                "median_distance": float(np.median(distances)),
-                "mean_distance": float(np.mean(distances)),
-                "iqr_distance": float(np.percentile(distances, 75) - np.percentile(distances, 25)),
-                "p90_distance": float(np.percentile(distances, 90)),
-            }
-        )
-        centroid_records.append(pd.Series(centroid, name=str(cell_type)))
+            centroid_records.append(centroid)
+    finally:
+        if getattr(adata, "file", None) is not None:
+            adata.file.close()
 
     if not distance_frames:
         raise ValueError(

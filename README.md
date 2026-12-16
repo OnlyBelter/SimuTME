@@ -64,16 +64,32 @@ conditional dependencies, see the [CLI usage guide](docs/usage.md).
 
 ### Run from the command line
 
-From the SimuTME repository root, copy the example configuration, edit
-`config.yaml`, then run it:
+Installing the package exposes the `simutme` command. From your working
+directory, copy the example configuration, update its paths, and run the CLI:
 
 ```bash
 cp src/config_example.yaml config.yaml
+
+# Inspect CLI options
+simutme --help
+
+# Run all datasets configured in config.yaml
+simutme --config config.yaml
+# Short flag form
+simutme -c config.yaml
+```
+
+You can also invoke the CLI as a Python module or through the legacy script
+entrypoint:
+
+```bash
+python -m simutme.cli --config config.yaml
 python src/main_simu_bulk.py --config config.yaml
 ```
 
-The runner executes every dataset in `config.yaml` in YAML order. To run only
-selected datasets, remove the other entries from the working configuration.
+Relative paths inside `config.yaml` resolve from the current working directory.
+The CLI runs every dataset in `config.yaml` in YAML order; to run only selected
+datasets, remove the other entries from your working configuration.
 
 ### Run from Python
 
