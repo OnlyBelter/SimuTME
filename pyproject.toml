@@ -31,6 +31,7 @@ simutme = "simutme.cli:main"
 
 [tool.poetry]
 packages = [{include = "simutme", from = "src"}]
+include = [{path = "src/simutme/email.local.example.yaml", format = ["sdist", "wheel"]}]
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]

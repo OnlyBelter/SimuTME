@@ -9,4 +9,5 @@ dist/
 *.egg-info/
 venv/
 .env
+/email.local.yaml
 # docs/superpowers/*

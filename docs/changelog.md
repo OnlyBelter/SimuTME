@@ -8,6 +8,14 @@ that changed on a given date.
 
 ### v0.6.0 — Packaging, Correctness, Performance, and Architecture Refactor
 
+#### Optional CLI email notifications
+
+- Added `--email-config` for an optional completion email after all configured
+  datasets finish successfully.
+- Added `SIMUTME_EMAIL_*` and `SIMUTME_SMTP_*` environment variable support;
+  email delivery errors do not change successful simulation results.
+- Added a credential-free example configuration and CLI usage instructions.
+
 #### Phase 1 — Correctness & Packaging
 - Fixed `str` / `Path` handling in `create_h5ad_dataset` and `ReadExp.__init__`,
   and replaced `O(N^2)` sample-ID intersections with `Index.intersection(..., sort=False)`.

@@ -91,6 +91,23 @@ Relative paths inside `config.yaml` resolve from the current working directory.
 The CLI runs every dataset in `config.yaml` in YAML order; to run only selected
 datasets, remove the other entries from your working configuration.
 
+### Optional completion email
+
+After every configured dataset finishes successfully, SimuTME can send a
+completion email. Copy the [email configuration example](src/simutme/email.local.example.yaml)
+to `email.local.yaml`, replace its placeholder values, and pass the file:
+
+```bash
+cp src/simutme/email.local.example.yaml email.local.yaml
+simutme --config config.yaml --email-config email.local.yaml
+```
+
+You can also omit `--email-config` and set `SIMUTME_EMAIL_SENDER`,
+`SIMUTME_EMAIL_RECEIVER`, `SIMUTME_EMAIL_PASSWORD`, and `SIMUTME_SMTP_SERVER`.
+`SIMUTME_SMTP_PORT` is optional and defaults to `465`. Email delivery is
+optional; a notification failure does not change a successful simulation
+result.
+
 ### Run from Python
 
 ```python

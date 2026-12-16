@@ -35,6 +35,27 @@ The runner checks that the configuration file exists and that it contains a
 nonempty `datasets` mapping. It reports invalid configuration structure before
 starting the simulation.
 
+## Configure email notifications
+
+You can request one completion email after every configured dataset finishes
+successfully. Email settings are optional, and an email delivery failure does
+not change a successful simulation result.
+
+Copy the [email config example](../src/simutme/email.local.example.yaml) to
+`email.local.yaml`, replace its placeholder values, and pass the file:
+
+```bash
+cp src/simutme/email.local.example.yaml email.local.yaml
+simutme --config config.yaml --email-config email.local.yaml
+```
+
+An explicit `--email-config` file takes precedence over environment settings.
+If you omit the option, set `SIMUTME_EMAIL_SENDER`,
+`SIMUTME_EMAIL_RECEIVER`, `SIMUTME_EMAIL_PASSWORD`, and
+`SIMUTME_SMTP_SERVER`. `SIMUTME_SMTP_PORT` is optional and defaults to `465`.
+If no complete settings are available, SimuTME skips the email notification.
+The local `email.local.yaml` filename is ignored by Git.
+
 ## Set input paths
 
 The `src/config_example.yaml` file lists the supported paths under `paths`.
