@@ -527,6 +527,9 @@ def _run_mixed_simulation(
     simu_bulk_dir = simu_bulk_dir / (
         f'{sampling_method_prop}_{n_sc_datasets}ds_{_n_base_output_tag(n_base)}_{output_tag}'
     )
+    stratify_min_quota = (
+        max(n_base.values) if isinstance(n_base, ResolvedNBaseValues) else int(n_base)
+    )
     bulk_generator = _wf().BulkGEPGenerator(
         simu_bulk_dir=simu_bulk_dir,
         merged_sc_dataset_file_path=config.merged_sc_dataset_file_path,
@@ -534,6 +537,7 @@ def _run_mixed_simulation(
         sc_dataset_ids=config.sc_dataset_ids,
         stratify_by_dataset=resolved_stratify,
         stratify_seed=config.sorted_bulk_imputation_seed,
+        stratify_min_quota=stratify_min_quota,
         bulk_dataset_name=dataset_name,
         sct_dataset_file_path=resolved_sct_dataset_file_path,
         check_basic_info=False,

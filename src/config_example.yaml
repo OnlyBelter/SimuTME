@@ -8,9 +8,6 @@ paths:
   gene_filtering_reference_file: "path/to/merged_tpm.csv"  # Optional gene-selection reference when GEP filtering is disabled; defaults to tcga_merged_tpm_file_path
   pred_cell_prop_file_path: "./datasets/predicted_cell_proportion_by_DeSide/Table_S3.csv"  # Optional shared prediction source for Dirichlet alpha or segment caps with GEP filtering
   merged_sc_dataset_file_path: "path/to/merged_sc_dataset.h5ad"
-  sorted_bulk_expr_file_path: "path/to/sorted_bulk_expr.tsv"  # Optional: sorted bulk reference expression matrix for SCT post-imputation
-  sorted_bulk_annot_file_path: "path/to/sorted_bulk_annot.tsv"  # Optional: annotation table for the sorted bulk reference
-  sorted_bulk_cell_type_mapping_file_path: "path/to/cell_type_mapping.csv"  # Optional: mapping between SCT and sorted-bulk cell types
 
 # --- Biological Constants ---
 constants:
@@ -120,22 +117,14 @@ parameters:
   n_base_seed: 42  # Seed for reproducible per-profile n_base draws
   sct_sampling_seed: null  # null records a fresh seed for each new SCT neighbor dataset
   mixed_serial_seed: null  # null records a fresh seed for each new serial Mixed dataset
-  sorted_bulk_cell_type_col: "Tumor_model_annot"  # Optional: cell-type column in sorted_bulk_annot_file_path
-  sorted_bulk_imputation_eps: 1.0e-8  # Optional: zero threshold for sparsity and imputation
-  sorted_bulk_imputation_seed: 123  # Optional: random seed for diagnostic sampling during sorted-bulk-guided SCT imputation
   dirichlet_sampling_seed: 123  # Optional: seed for reproducible Dirichlet cell-fraction draws
-  sorted_bulk_imputation_batch_size: 128  # Optional: batch size during SCT imputation
-  sorted_bulk_imputation_boxplot_sample_size: 1000  # Optional: sample size for SCT boxplot rendering
-  sorted_bulk_imputation_bulk_weight: 0.5  # Optional: sorted-bulk contribution for the included==1 averaging branch; 0.5 keeps the previous 50/50 blend
-  sorted_bulk_imputation_y_frac_threshold: 0.15  # Optional: cap for the newly added expression fraction in each SCT sample
-  sorted_bulk_imputation_output_suffix: "_sorted_bulk_imputed"  # Optional: suffix appended to the imputed SCT h5ad
   run_sample_diversity_analysis: true  # Optional: run sample-diversity analysis after each SCT dataset is generated
   sample_diversity_gene_mode: "all"  # Optional: "all", "hvg", or "provided_gene_list"
   sample_diversity_n_top_genes: 2000  # Optional: only used when sample_diversity_gene_mode is "hvg"
   sample_diversity_gene_list_path: null  # Optional: path to a gene list file when sample_diversity_gene_mode is "provided_gene_list"
   sample_diversity_distance_metric: "cosine"  # Optional: "cosine" or "l2"
   sample_diversity_min_samples_per_cell_type: 5  # Optional: skip cell types with fewer samples than this threshold
-  stratify_by_dataset: "none"   # Optional: "none" (default) or "balanced_quota". "balanced_quota" downsamples each (cell_type, dataset_id) group to the size of the smallest dataset still containing that cell type, preventing large datasets from dominating the candidate pool. Can also be overridden per-SCT dataset below.
+  stratify_by_dataset: "none"   # Optional: "none" (default) or "balanced_quota". "balanced_quota" keeps all eligible cells and applies per-sample dataset weights w_d = min(n_d, max(smallest_dataset_size, n_base)) (using max(n_base_values) when n_base_values is configured) independently for every target type/subtype in output_types (including B-cell, Fibroblast, and CD8-T subtypes), preventing large datasets from dominating while drawing randomly from all cells on every sample. Can also be overridden per-SCT dataset below.
   mixed_sct_loading_mode: "auto"  # Optional Mixed-only SCT loading mode: "auto" prefers eager loading for smaller SCT references and lazy backed loading for larger ones; use "eager" for maximum speed when RAM is sufficient, or "lazy" to minimize memory usage.
   mixed_sct_auto_eager_max_gb: 4.0  # Optional threshold used only when mixed_sct_loading_mode is "auto"; eager loading is selected when the estimated dense float32 SCT matrix size is <= this value in GiB.
   mixed_candidate_workers: 0  # 0 keeps serial generation; positive values enable segment/Dirichlet batches with mgep or PCA-space L1 median_gep
@@ -154,7 +143,7 @@ datasets:
     n_samples: 10  # Number of bulk samples to simulate for each cell type
     sampling_method_gep: "n_neighbors"  # Required for SCT datasets: sampling method for finding single cells, either "random" or "n_neighbors"
     neighbor_sampling_scheme: "single_anchor"  # Optional SCT-only: "single_anchor" (default) keeps the existing one-anchor neighbor sampling; "two_half_anchor" builds one SCT sample from two half-sized neighbor groups and softly prefers different datasets for the two halves when feasible.
-    stratify_by_dataset: "none"   # Keep all eligible dataset rows; "balanced_quota" intentionally downsamples larger dataset pools.
+    stratify_by_dataset: "none"   # "none" samples uniformly across all eligible cells; "balanced_quota" keeps all eligible cells and applies per-sample dataset-balanced weights.
     cancer_cell_dataset_ids: ["hnscc_puram_03"]  # Optional for SCT only: restrict rows with cell_type == "Cancer Cells" to these dataset_id values
     non_cancer_cell_dataset_ids: ["hnscc_cillo_01", "pdac_peng_02", "hnscc_puram_03", "pdac_steele_04", "luad_kim_05", "nsclc_guo_06", "prad_cheng_08", "prad_dong_09", "hcc_sun_10", "gbm_neftel_11", "gbm_abdelfattah_12"]  # Optional for SCT only: restrict all non-cancer rows to these dataset_id values; later Mixed datasets inherit this through the generated SCT dataset
     selected_subtypes_by_cell_type:  # Optional SCT-only override: restrict the single-cell candidate pool for a parent cell type while keeping the generated SCT label as the parent cell type; use "auto" to randomly choose the parent pool or one configured subtype per sample

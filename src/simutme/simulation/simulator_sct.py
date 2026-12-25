@@ -64,6 +64,7 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
                  sampling_method_gep: str = 'random',
                  stratify_by_dataset: str = "none",
                  stratify_seed: int = 123,
+                 stratify_min_quota: Optional[int] = None,
                  check_basic_info: bool = True):
 
         super().__init__(
@@ -76,6 +77,7 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
             stratify_by_dataset=stratify_by_dataset,
             selected_subtypes_by_cell_type=selected_subtypes_by_cell_type,
             stratify_seed=stratify_seed,
+            stratify_min_quota=stratify_min_quota,
             bulk_dataset_name=bulk_dataset_name,
             zero_ratio_threshold=zero_ratio_threshold,
             sct_dataset_file_path=None,
@@ -172,6 +174,12 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
             self.generated_bulk_gep_staging_fp.exists() or self.generated_bulk_gep_csv_fp.exists()
         ):
             raise ValueError("Unmarked partial SCT output cannot resume in all-cell mode; use a new name.")
+        effective_stratify_min_quota = (
+            self.stratify_min_quota
+            if getattr(self, "stratify_min_quota", None) is not None
+            else int(max_n_base)
+        )
+        self._active_stratify_min_quota = effective_stratify_min_quota
         self.sct_sampling_seed_metadata = None
         if sampling_method == "n_neighbors":
             seed_path = self.generated_bulk_gep_fp.with_suffix(".sampling-seed.json")
@@ -201,6 +209,9 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
                 "cell_subtype_col": self.subtype_col_name,
                 "output_types": self.cell_type_used + self.cell_subtype_used,
             }
+            if self.stratify_by_dataset == "balanced_quota":
+                settings["stratify_mode"] = "per_sample"
+                settings["stratify_min_quota"] = effective_stratify_min_quota
             self.sct_sampling_seed_metadata = resolve_dataset_seed(
                 seed_path, sct_sampling_seed, settings,
                 [self.generated_bulk_gep_staging_fp, self.generated_bulk_gep_csv_fp,
@@ -219,6 +230,8 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
                 self.merged_sc_dataset.X, self.merged_sc_dataset_obs,
                 self.cell_type_col_name, self.subtype_col_name,
                 self.selected_subtypes_by_cell_type,
+                stratify_by_dataset=self.stratify_by_dataset,
+                stratify_min_quota=effective_stratify_min_quota,
             )
 
         # 1. Setup Configuration

@@ -4,6 +4,7 @@ import multiprocessing
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from .nneighbors_shared_memory import NeighborData, parallel_sample_with_nearest_neighbors
+from .sampling import balanced_quota_dataset_probs
 
 
 class SimuMethod:
@@ -84,6 +85,8 @@ def sample_with_neighbors(
         sc_dataset: str = 'merged_sc_dataset',
         neighbor_sampling_scheme: str = NeighborSamplingScheme.SINGLE_ANCHOR,
         task_seeds: Optional[Dict[str, Any]] = None,
+        stratify_by_dataset: str = 'none',
+        stratify_min_quota: Optional[int] = None,
 ) -> List[Tuple[str, ...]]:
     """Sample cells using nearest neighbor method."""
     sampling_tasks = [
@@ -95,6 +98,8 @@ def sample_with_neighbors(
             'minimum_n_base': minimum_n_base,
             'sc_dataset': sc_dataset,
             'neighbor_sampling_scheme': neighbor_sampling_scheme,
+            'stratify_by_dataset': stratify_by_dataset,
+            'stratify_min_quota': stratify_min_quota,
         }
         for _, row in sampled_cell_ids.iterrows()
     ]
@@ -119,21 +124,46 @@ def sample_random(
         minimum_n_base: int,
         n_threads: int,
         rng=None,
+        stratify_by_dataset: str = 'none',
+        stratify_min_quota: Optional[int] = None,
 ) -> List[Tuple[str, ...]]:
     """Sample cells randomly."""
     if not sep_by_patient:
         random = np.random if rng is None else rng
         pools = {}
+        pool_probs = {}
         results = []
         source_ids = obs_df.index.to_numpy()
+        use_balanced = (
+            stratify_by_dataset == "balanced_quota"
+            and "dataset_id" in obs_df.columns
+        )
+        dataset_values = obs_df["dataset_id"].to_numpy() if use_balanced else None
         columns = sampled_cell_ids.loc[sampled_cell_ids['n_cell'] != 0, 'class_by'].unique()
         for column in columns:
             if column not in obs_df.columns:
                 raise KeyError(f'Column "{column}" not found in obs_df.')
-            pools[column] = {
-                label: source_ids[positions]
-                for label, positions in obs_df.groupby(column, observed=True).indices.items()
-            }
+            col_pools = {}
+            col_probs = {}
+            for label, positions in obs_df.groupby(column, observed=True).indices.items():
+                col_pools[label] = source_ids[positions]
+                if use_balanced and len(positions) > 0:
+                    ds_slice = dataset_values[positions]
+                    unique_ds, inverse, counts = np.unique(
+                        ds_slice.astype(str), return_inverse=True, return_counts=True
+                    )
+                    if len(unique_ds) > 1:
+                        _, ds_probs = balanced_quota_dataset_probs(
+                            counts, min_quota=stratify_min_quota
+                        )
+                        cell_weights = ds_probs[inverse] / counts[inverse]
+                        col_probs[label] = cell_weights / cell_weights.sum()
+                    else:
+                        col_probs[label] = None
+                else:
+                    col_probs[label] = None
+            pools[column] = col_pools
+            pool_probs[column] = col_probs
         for row in sampled_cell_ids.itertuples(index=False):
             if row.n_cell == 0:
                 results.append(tuple())
@@ -144,6 +174,7 @@ def sample_random(
                     and 'Epithelial Cells' in class_pools and 'Glioma Cells' in class_pools):
                 cell_type = 'Glioma Cells' if random.random() <= 0.1 else 'Epithelial Cells'
             available = class_pools.get(cell_type, np.array([], dtype=object))
+            probs = pool_probs[row.class_by].get(cell_type)
             if len(available) < minimum_n_base:
                 raise ValueError(
                     f"The number of cells in '{cell_type}' ({len(available)}) is less than "
@@ -151,6 +182,10 @@ def sample_random(
                 )
             if len(available) <= row.n_cell:
                 chosen = available
+            elif probs is not None:
+                chosen = available[
+                    random.choice(len(available), size=row.n_cell, replace=False, p=probs)
+                ]
             elif row.n_cell == 1:
                 index = (
                     random.integers(len(available), size=1)

@@ -44,6 +44,7 @@ from .staging import (
     validate_parallel_checkpoint,
 )
 from .sampling import (
+    balanced_quota_dataset_probs,
     estimate_dirichlet_alpha_from_pred_cell_props,
     flatten_cell_type2subtype,
     format_segment_fraction_caps,
@@ -303,6 +304,7 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         stratify_by_dataset: str = "none",
         selected_subtypes_by_cell_type: Optional[Dict[str, List[str]]] = None,
         stratify_seed: int = 123,
+        stratify_min_quota: Optional[int] = None,
         bulk_dataset_name: str = "simulated_bulk",
         check_basic_info: bool = True,
         zero_ratio_threshold: float = 0.97,
@@ -321,6 +323,16 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             raise ValueError(
                 f"Invalid stratify_by_dataset={stratify_by_dataset!r}; expected one of {sorted(allowed_stratify)}"
             )
+        if stratify_min_quota is not None:
+            if (
+                isinstance(stratify_min_quota, (bool, np.bool_))
+                or not isinstance(stratify_min_quota, (int, np.integer))
+                or int(stratify_min_quota) < 1
+            ):
+                raise ValueError(
+                    f"Invalid stratify_min_quota={stratify_min_quota!r}; expected a positive integer or None."
+                )
+            stratify_min_quota = int(stratify_min_quota)
         allowed_loading_modes = {"auto", "eager", "lazy"}
         if mixed_sct_loading_mode not in allowed_loading_modes:
             raise ValueError(
@@ -347,6 +359,7 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             selected_subtypes_by_cell_type
         )
         self.stratify_seed = int(stratify_seed)
+        self.stratify_min_quota = stratify_min_quota
         self.bulk_dataset_name = bulk_dataset_name
         self.zero_ratio_threshold = zero_ratio_threshold
         self.sc_dataset_gep_type = sc_dataset_gep_type
@@ -1276,6 +1289,18 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         n_threads = get_available_threads(n_threads)
 
         # Execute sampling based on method
+        use_balanced_stratify = (
+            (sc_dataset or DatasetType.MERGED_SC) == DatasetType.MERGED_SC
+            and getattr(self, "stratify_by_dataset", "none") == "balanced_quota"
+        )
+        stratify_options = {}
+        if use_balanced_stratify:
+            stratify_options = {
+                "stratify_by_dataset": "balanced_quota",
+                "stratify_min_quota": getattr(
+                    self, "_active_stratify_min_quota", getattr(self, "stratify_min_quota", None)
+                ),
+            }
         if should_use_neighbor_sampling(sc_dataset, sampling_method_gep):
             neighbor_options = {} if task_seeds is None else {"task_seeds": task_seeds}
             results = sample_with_neighbors(
@@ -1287,12 +1312,15 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                 sc_dataset=sc_dataset or DatasetType.MERGED_SC,
                 neighbor_sampling_scheme=neighbor_sampling_scheme,
                 **neighbor_options,
+                **stratify_options,
             )
         else:
             random_options = {} if rng is None else {"rng": rng}
             results = sample_random(
                 sampled_cell_ids, obs_df, sep_by_patient,
-                sc_dataset, minimum_n_base, n_threads, **random_options
+                sc_dataset, minimum_n_base, n_threads,
+                **random_options,
+                **stratify_options,
             )
 
         # Format results
@@ -1490,16 +1518,49 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         if missing_ds:
             raise ValueError(f"Invalid datasets in {label}: {missing_ds}. Available: {self.dataset_in_sc}")
 
-    def _stratify_obs_by_dataset_balanced_quota(self, obs_df: pd.DataFrame) -> pd.DataFrame:
-        """Down-sample obs so each (cell_type, dataset_id) group has equal quota per cell type.
+    def _resolve_stratify_group_labels(self, obs_df: pd.DataFrame) -> Optional[pd.Series]:
+        """Resolve per-row target labels (parent cell types + configured subtypes) for stratification."""
+        if "output_types" in obs_df.columns:
+            return obs_df["output_types"]
 
-        For each cell_type c present in obs_df:
+        cell_type_col = self.cell_type_col_name
+        subtype_col = getattr(self, "subtype_col_name", None)
+        cell_subtype_used = getattr(self, "cell_subtype_used", None) or []
+
+        if subtype_col and subtype_col in obs_df.columns and cell_subtype_used:
+            subtype_mask = obs_df[subtype_col].isin(cell_subtype_used)
+            if cell_type_col in obs_df.columns:
+                labels = np.where(
+                    subtype_mask,
+                    obs_df[subtype_col].astype(str),
+                    obs_df[cell_type_col].astype(str),
+                )
+                return pd.Series(labels, index=obs_df.index, name="output_types")
+            return obs_df[subtype_col]
+
+        if cell_type_col in obs_df.columns:
+            return obs_df[cell_type_col]
+
+        logger.warning(
+            "stratify_by_dataset=balanced_quota skipped: obs_df has no column %r",
+            cell_type_col,
+        )
+        return None
+
+    def _stratify_obs_by_dataset_balanced_quota(self, obs_df: pd.DataFrame) -> pd.DataFrame:
+        """Down-sample obs so each (target_type, dataset_id) group has a balanced quota.
+
+        Target types follow ``output_types`` (including configured subtypes such as
+        B-cell, Fibroblast, and CD8-T subtypes) rather than only parent cell types.
+
+        For each target type c present in obs_df:
           - group rows by dataset_id -> n_d(c) rows per dataset
-          - K(c) = min_d n_d(c) over datasets with cell_type c
+          - K(c) = max(min_d n_d(c), stratify_min_quota) if stratify_min_quota is set,
+            otherwise min_d n_d(c)
           - from each dataset, sample min(n_d(c), K(c)) rows without replacement.
 
         Preserves existing DataFrame columns. Rows within each group are sampled with an
-        RNG seeded from self.stratify_seed XOR a stable hash of the cell_type name, so
+        RNG seeded from self.stratify_seed XOR a stable hash of the target label, so
         results are reproducible across runs with identical inputs / stratify_seed.
 
         If obs_df is empty, returns unchanged. If stratify_by_dataset is not
@@ -1510,16 +1571,13 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         if obs_df is None or len(obs_df) == 0:
             return obs_df
 
-        cell_type_col = self.cell_type_col_name
-        if cell_type_col not in obs_df.columns:
-            logger.warning(
-                "stratify_by_dataset=balanced_quota skipped: obs_df has no column %r",
-                cell_type_col,
-            )
+        group_labels = self._resolve_stratify_group_labels(obs_df)
+        if group_labels is None:
             return obs_df
 
+        min_quota = getattr(self, "stratify_min_quota", None)
         per_cell_type_parts = []
-        for cell_type, ct_df in obs_df.groupby(cell_type_col, sort=False, observed=True):
+        for cell_type, ct_df in obs_df.groupby(group_labels, sort=False, observed=True):
             if len(ct_df) == 0:
                 continue
             per_ds = ct_df.groupby("dataset_id", sort=False, observed=True)
@@ -1528,11 +1586,12 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                 # No-op if any dataset contributes zero rows for this type (groupby already handled).
                 per_cell_type_parts.append(ct_df.iloc[0:0])
                 continue
-            K = int(counts.min())
+            min_ds_count = int(counts.min())
+            K = max(min_ds_count, int(min_quota)) if min_quota is not None else min_ds_count
             bottleneck_ds = str(counts.idxmin())
             before_rows = len(ct_df)
 
-            if K < 10:
+            if min_quota is None and K < 10:
                 logger.warning(
                     "Balanced quota for cell_type %s is only K=%s rows per dataset "
                     "(bottleneck dataset: %s). Consider widening the source dataset pool.",
@@ -1558,12 +1617,27 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             stratified_ct = ct_df.loc[ct_rows_kept_indices]
             after_rows = len(stratified_ct)
             n_datasets = int(counts.shape[0])
-            logger.info(
-                "Stratified %s: K=%d (bottleneck dataset: %s, %d datasets total), "
-                "kept %d rows per dataset × %d datasets = %d rows (was: %d rows before)",
-                cell_type, K, bottleneck_ds, n_datasets,
-                K, n_datasets, after_rows, before_rows,
-            )
+            n_below_quota = int((counts < K).sum())
+            if min_quota is not None and after_rows < int(min_quota):
+                logger.warning(
+                    "Balanced quota for cell_type %s kept all %d available rows across %d datasets, "
+                    "which is still below stratify_min_quota=%d.",
+                    cell_type, after_rows, n_datasets, int(min_quota),
+                )
+            if min_quota is not None:
+                logger.info(
+                    "Stratified %s: K=%d (min_dataset=%d from %s, floor=%d, %d/%d datasets below K), "
+                    "kept %d rows across %d datasets (was: %d rows before)",
+                    cell_type, K, min_ds_count, bottleneck_ds, int(min_quota),
+                    n_below_quota, n_datasets, after_rows, n_datasets, before_rows,
+                )
+            else:
+                logger.info(
+                    "Stratified %s: K=%d (bottleneck dataset: %s, %d datasets total), "
+                    "kept %d rows per dataset × %d datasets = %d rows (was: %d rows before)",
+                    cell_type, K, bottleneck_ds, n_datasets,
+                    K, n_datasets, after_rows, before_rows,
+                )
             per_cell_type_parts.append(stratified_ct)
 
         if not per_cell_type_parts:
@@ -1596,11 +1670,6 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
                 self.merged_sc_dataset.obs['dataset_id'].isin(self.sc_dataset_used)
             ].copy()
 
-        # Dataset-balanced stratified down-sampling (applied after cancer/non-cancer +
-        # dataset_id filters but before zero_ratio filtering, which further reduces the pool
-        # uniformly across rows).
-        self.merged_sc_dataset_obs = self._stratify_obs_by_dataset_balanced_quota(self.merged_sc_dataset_obs)
-
         # Zero ratio check
         if check_zero_ratio:
             if self.merged_sc_dataset_df is None:
@@ -1626,6 +1695,43 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             self.merged_sc_dataset_obs['output_types'] != 'Unknown'].copy()
         self.merged_sc_dataset_df = self.merged_sc_dataset_df.loc[self.merged_sc_dataset_obs.index, :].copy()
         self.merged_sc_dataset = self.merged_sc_dataset[self.merged_sc_dataset_obs.index, :]
+
+        # Keep all eligible cells in the candidate pool; when
+        # stratify_by_dataset == "balanced_quota", balanced dataset weights are
+        # applied dynamically per sample for every target type in output_types
+        # (including configured subtypes) so every draw can reach all cells.
+        if (
+            self.stratify_by_dataset == "balanced_quota"
+            and "dataset_id" in self.merged_sc_dataset_obs.columns
+        ):
+            logger.info(
+                "stratify_by_dataset='balanced_quota': retaining all %d eligible cells across %d "
+                "output_types and applying per-sample balanced-quota weighting (floor=%s).",
+                len(self.merged_sc_dataset_obs),
+                len(output_types),
+                self.stratify_min_quota,
+            )
+            for target_type, ct_df in self.merged_sc_dataset_obs.groupby(
+                "output_types", sort=False, observed=True
+            ):
+                ds_counts = ct_df.groupby("dataset_id", sort=False, observed=True).size()
+                if ds_counts.empty:
+                    continue
+                quota, ds_probs = balanced_quota_dataset_probs(
+                    ds_counts.to_numpy(dtype=np.int64),
+                    min_quota=self.stratify_min_quota,
+                )
+                logger.info(
+                    "Balanced-quota pool [%s]: %d cells across %d datasets "
+                    "(min_ds=%d, K=%d, floor=%s, max_ds_prob=%.1f%%)",
+                    target_type,
+                    len(ct_df),
+                    len(ds_counts),
+                    int(ds_counts.min()),
+                    quota,
+                    self.stratify_min_quota,
+                    float(ds_probs.max()) * 100.0,
+                )
 
     def _check_intermediate_generated_gep(self):
         check_intermediate_generated_gep(self)

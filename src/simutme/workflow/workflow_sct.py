@@ -149,6 +149,9 @@ def _run_sct_simulation(
     sc_dataset_dir = simu_bulk_dir / (
         f'generated_sct_dataset_{n_sc_datasets}ds_{_n_base_output_tag(n_base)}_all_subtypes'
     )
+    stratify_min_quota = (
+        max(n_base.values) if isinstance(n_base, ResolvedNBaseValues) else int(n_base)
+    )
     sct_generator = _wf().SingleCellTypeGEPGenerator(
         simu_bulk_dir=sc_dataset_dir,
         cell_type2subtype=config.cell_type2subtypes,
@@ -158,6 +161,7 @@ def _run_sct_simulation(
         stratify_by_dataset=resolved_stratify,
         selected_subtypes_by_cell_type=resolved_selected_subtypes,
         stratify_seed=config.sorted_bulk_imputation_seed,
+        stratify_min_quota=stratify_min_quota,
         bulk_dataset_name=dataset_name,
         merged_sc_dataset_file_path=config.merged_sc_dataset_file_path,
         zero_ratio_threshold=params.get('zero_ratio_threshold', 0.97),

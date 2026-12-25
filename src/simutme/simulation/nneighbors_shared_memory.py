@@ -16,6 +16,8 @@ from multiprocessing import shared_memory, Pool
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple, Optional, Any, Union
 
+from .sampling import balanced_quota_dataset_probs
+
 logger = logging.getLogger(__name__)
 
 # Set thread limits before numpy operations
@@ -40,6 +42,8 @@ class SampleTaskArgs:
     glioma_epi_ratio: float = 0.1
     neighbor_sampling_scheme: str = 'single_anchor'
     random_seed: Optional[List[int]] = None
+    stratify_by_dataset: str = 'none'
+    stratify_min_quota: Optional[int] = None
 
     def to_tuple(self) -> tuple:
         """Convert to tuple for multiprocessing."""
@@ -54,6 +58,8 @@ class SampleTaskArgs:
             self.glioma_epi_ratio,
             self.neighbor_sampling_scheme,
             self.random_seed,
+            self.stratify_by_dataset,
+            self.stratify_min_quota,
         )
 
     @classmethod
@@ -70,6 +76,8 @@ class SampleTaskArgs:
             glioma_epi_ratio=args[7],
             neighbor_sampling_scheme=args[8],
             random_seed=args[9] if len(args) > 9 else None,
+            stratify_by_dataset=args[10] if len(args) > 10 else 'none',
+            stratify_min_quota=args[11] if len(args) > 11 else None,
         )
 
     @classmethod
@@ -86,6 +94,8 @@ class SampleTaskArgs:
             glioma_epi_ratio=d.get('glioma_epi_ratio', 0.1),
             neighbor_sampling_scheme=d.get('neighbor_sampling_scheme', 'single_anchor'),
             random_seed=d.get('random_seed'),
+            stratify_by_dataset=d.get('stratify_by_dataset', 'none'),
+            stratify_min_quota=d.get('stratify_min_quota'),
         )
 
 
@@ -110,6 +120,20 @@ class _SubPool:
     _patient_source_ids: Optional[np.ndarray] = None
     _patient_raw_ids: Optional[np.ndarray] = None
     _patient_pools_cache: Optional[Tuple[List[Tuple[Any, int]], Dict[Any, '_SubPool']]] = None
+    _dataset_positions_cache: Optional[Tuple[Tuple[np.ndarray, ...], np.ndarray]] = None
+
+    def get_dataset_positions(self) -> Optional[Tuple[Tuple[np.ndarray, ...], np.ndarray]]:
+        if self.dataset_ids is None or not self.dataset_ids:
+            return None
+        if self._dataset_positions_cache is None:
+            grouped: Dict[str, List[int]] = {}
+            for pos, ds_id in enumerate(self.dataset_ids):
+                grouped.setdefault(str(ds_id), []).append(pos)
+            ordered_ds = sorted(grouped.keys())
+            positions = tuple(np.asarray(grouped[ds_id], dtype=np.int64) for ds_id in ordered_ds)
+            counts = np.array([len(pos) for pos in positions], dtype=np.int64)
+            self._dataset_positions_cache = (positions, counts)
+        return self._dataset_positions_cache
 
 
 @dataclass
@@ -692,6 +716,8 @@ def worker_sample(args: tuple) -> Union[Tuple[str, ...], Tuple[Tuple[str, ...], 
             neighbor_sampling_scheme=task.neighbor_sampling_scheme,
             sampling_index=_worker_data.sampling_index,
             rng=task_rng,
+            stratify_by_dataset=task.stratify_by_dataset,
+            stratify_min_quota=task.stratify_min_quota,
         )
     except Exception as e:
         logger.error(f"Error processing cell_type={task.cell_type}: {e}")
@@ -788,6 +814,8 @@ def get_sample_id_with_neighbors(
         neighbor_sampling_scheme: str = 'single_anchor',
         sampling_index: Optional[WorkerSamplingIndex] = None,
         rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None,
+        stratify_by_dataset: str = 'none',
+        stratify_min_quota: Optional[int] = None,
 ) -> Union[Tuple[str, ...], Tuple[Tuple[str, ...], ...]]:
     """
     Select sample IDs using pre-computed per-class neighbor data.
@@ -861,6 +889,8 @@ def get_sample_id_with_neighbors(
             minimum_n_base=minimum_n_base,
             sampling_index=sampling_index,
             rng=rng,
+            stratify_by_dataset=stratify_by_dataset,
+            stratify_min_quota=stratify_min_quota,
         )
     else:
         sampler = lambda: _sample_single_neighbor_group(
@@ -873,6 +903,8 @@ def get_sample_id_with_neighbors(
             minimum_n_base=minimum_n_base,
             sampling_index=sampling_index,
             rng=rng,
+            stratify_by_dataset=stratify_by_dataset,
+            stratify_min_quota=stratify_min_quota,
         )[0]
 
     selected_samples: Dict[Tuple[str, ...], int] = {}
@@ -928,6 +960,8 @@ def _sample_single_neighbor_group(
         excluded_dataset_id: Optional[str] = None,
         sampling_index: Optional[WorkerSamplingIndex] = None,
         rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None,
+        stratify_by_dataset: str = 'none',
+        stratify_min_quota: Optional[int] = None,
 ) -> Tuple[Tuple[str, ...], Optional[str]]:
     random = np.random if rng is None else rng
     if cell_type not in distance_dict:
@@ -970,7 +1004,18 @@ def _sample_single_neighbor_group(
             preferred = [ds_id for ds_id in candidate_datasets if ds_id != excluded_dataset_id]
             feasible = [ds_id for ds_id in preferred if class_pool.dataset_counts[ds_id] >= minimum_n_base]
             if feasible:
-                selected_dataset_id = str(random.choice(feasible))
+                if stratify_by_dataset == "balanced_quota" and len(feasible) > 1:
+                    feasible_counts = np.array(
+                        [class_pool.dataset_counts[ds_id] for ds_id in feasible], dtype=np.int64
+                    )
+                    _, feasible_probs = balanced_quota_dataset_probs(
+                        feasible_counts, min_quota=stratify_min_quota
+                    )
+                    selected_dataset_id = str(
+                        feasible[int(random.choice(len(feasible), p=feasible_probs))]
+                    )
+                else:
+                    selected_dataset_id = str(random.choice(feasible))
         if selected_dataset_id is not None:
             active_pool = class_pool.dataset_pools.get(selected_dataset_id)
             if active_pool is None:
@@ -987,6 +1032,8 @@ def _sample_single_neighbor_group(
                     raw_count=0,
                     dataset_ids=[] if class_pool.has_dataset_id else None,
                 )
+
+    dataset_restricted = selected_dataset_id is not None
 
     if sep_by_patient:
         if not class_pool.has_sample_id:
@@ -1019,11 +1066,31 @@ def _sample_single_neighbor_group(
     if minimum_n_base <= len(id_pool) <= n_base:
         return tuple(sorted(id_pool)), selected_dataset_id
 
-    anchor_local_idx = (
-        int(random.integers(0, len(id_pool)))
-        if isinstance(random, np.random.Generator)
-        else int(random.randint(0, len(id_pool)))
-    )
+    anchor_local_idx = None
+    if (
+        stratify_by_dataset == "balanced_quota"
+        and not dataset_restricted
+        and not sep_by_patient
+    ):
+        ds_info = active_pool.get_dataset_positions()
+        if ds_info is not None and len(ds_info[0]) > 1:
+            ds_positions, ds_counts = ds_info
+            _, ds_probs = balanced_quota_dataset_probs(ds_counts, min_quota=stratify_min_quota)
+            ds_idx = int(random.choice(len(ds_positions), p=ds_probs))
+            positions = ds_positions[ds_idx]
+            pos_idx = (
+                int(random.integers(0, len(positions)))
+                if isinstance(random, np.random.Generator)
+                else int(random.randint(0, len(positions)))
+            )
+            anchor_local_idx = int(positions[pos_idx])
+
+    if anchor_local_idx is None:
+        anchor_local_idx = (
+            int(random.integers(0, len(id_pool)))
+            if isinstance(random, np.random.Generator)
+            else int(random.randint(0, len(id_pool)))
+        )
     anchor_id = id_pool[anchor_local_idx]
     anchor_matrix_idx = int(indices_pool[anchor_local_idx])
     if active_pool.dataset_ids is not None:
@@ -1066,6 +1133,8 @@ def _sample_ids_two_half_anchor(
         minimum_n_base: int = 1,
         sampling_index: Optional[WorkerSamplingIndex] = None,
         rng: Optional[Union[np.random.Generator, np.random.RandomState]] = None,
+        stratify_by_dataset: str = 'none',
+        stratify_min_quota: Optional[int] = None,
 ) -> Tuple[str, ...]:
     half_1_size = int(np.ceil(n_base / 2.0))
     half_2_size = int(n_base - half_1_size)
@@ -1080,6 +1149,8 @@ def _sample_ids_two_half_anchor(
         minimum_n_base=minimum_n_base,
         sampling_index=sampling_index,
         rng=rng,
+        stratify_by_dataset=stratify_by_dataset,
+        stratify_min_quota=stratify_min_quota,
     )
 
     if half_2_size == 0:
@@ -1099,6 +1170,8 @@ def _sample_ids_two_half_anchor(
             excluded_dataset_id=first_dataset_id,
             sampling_index=sampling_index,
             rng=rng,
+            stratify_by_dataset=stratify_by_dataset,
+            stratify_min_quota=stratify_min_quota,
         )
         used_different_dataset = (
             first_dataset_id is not None and second_dataset_id is not None and first_dataset_id != second_dataset_id
@@ -1114,6 +1187,8 @@ def _sample_ids_two_half_anchor(
             minimum_n_base=minimum_n_base,
             sampling_index=sampling_index,
             rng=rng,
+            stratify_by_dataset=stratify_by_dataset,
+            stratify_min_quota=stratify_min_quota,
         )
 
     if used_different_dataset:

@@ -18,6 +18,25 @@ def flatten_cell_type2subtype(cell_type2subtype: Dict[str, List[str]]) -> List[s
     return cell_type_with_subtype
 
 
+def balanced_quota_dataset_probs(
+    counts: np.ndarray,
+    min_quota: Optional[int] = None,
+) -> tuple[int, np.ndarray]:
+    """Compute balanced-quota cap K and normalized dataset sampling probabilities.
+
+    For dataset cell counts n_d > 0:
+      K = max(min(n_d), min_quota) if min_quota is provided else min(n_d)
+      w_d = min(n_d, K), p_d = w_d / sum(w)
+    """
+    counts_arr = np.asarray(counts, dtype=np.int64)
+    if counts_arr.ndim != 1 or counts_arr.size == 0 or (counts_arr <= 0).any():
+        raise ValueError("Dataset cell counts must be a non-empty 1D array of positive integers.")
+    min_count = int(counts_arr.min())
+    quota = max(min_count, int(min_quota)) if min_quota is not None else min_count
+    weights = np.minimum(counts_arr, quota).astype(np.float64)
+    return quota, weights / weights.sum()
+
+
 def restrict_cell_type2subtype_to_output_types(
     cell_type2subtype: Dict[str, List[str]],
     output_types: Optional[List[str]],

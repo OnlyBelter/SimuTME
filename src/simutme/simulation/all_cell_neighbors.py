@@ -9,6 +9,8 @@ from scipy.sparse import issparse
 from sklearn.metrics import euclidean_distances
 from sklearn.utils.extmath import row_norms
 
+from .sampling import balanced_quota_dataset_probs
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,11 +35,16 @@ class AllCellNeighborSampler:
 
     def __init__(self, expression, obs, parent_column, subtype_column,
                  selected_subtypes=None, working_memory_bytes=256 * 1024 ** 2,
-                 cache_bytes=64 * 1024 ** 2):
+                 cache_bytes=64 * 1024 ** 2, stratify_by_dataset="none",
+                 stratify_min_quota=None):
         if expression.shape[0] != len(obs) or not obs.index.is_unique:
             raise ValueError("Neighbor expression and unique observation rows must align.")
         if working_memory_bytes < 1 or cache_bytes < 0:
             raise ValueError("Working memory must be positive and cache memory nonnegative.")
+        if stratify_by_dataset not in {"none", "balanced_quota"}:
+            raise ValueError(
+                f"Invalid stratify_by_dataset={stratify_by_dataset!r}; expected 'none' or 'balanced_quota'."
+            )
         self.expression = expression
         self.obs = obs
         self.parent_column = parent_column
@@ -45,10 +52,13 @@ class AllCellNeighborSampler:
         self.selected_subtypes = selected_subtypes or {}
         self.working_memory_bytes = working_memory_bytes
         self.cache_bytes = cache_bytes
+        self.stratify_by_dataset = stratify_by_dataset
+        self.stratify_min_quota = None if stratify_min_quota is None else int(stratify_min_quota)
         self.cache = OrderedDict()
         self.column_groups = {}
         self.cache_size = 0
         self.pools = {}
+        self.dataset_pools = {}
         self.active_key = None
         self.active_expression = self.active_norms = None
         self.stats = dict(queries=0, cache_hits=0, evictions=0, query_seconds=0.0,
@@ -69,6 +79,31 @@ class AllCellNeighborSampler:
                     raise ValueError("Subtype restriction requires the subtype column.")
                 rows = rows[self.obs[self.subtype_column].iloc[rows].isin(allowed).to_numpy()]
             self.pools[key] = (rows, self.obs.index.to_numpy()[rows])
+            self.dataset_pools[key] = None
+            if (
+                self.stratify_by_dataset == "balanced_quota"
+                and len(rows) > 0
+                and "dataset_id" in self.obs.columns
+            ):
+                ds_groups = self.obs["dataset_id"].iloc[rows].groupby(
+                    self.obs["dataset_id"].iloc[rows], observed=True
+                ).indices
+                ordered_ds = sorted(ds_groups.keys(), key=str)
+                if len(ordered_ds) > 1:
+                    ds_positions = tuple(
+                        np.asarray(ds_groups[ds_id], dtype=np.int64) for ds_id in ordered_ds
+                    )
+                    ds_counts = np.array([len(pos) for pos in ds_positions], dtype=np.int64)
+                    quota, ds_probs = balanced_quota_dataset_probs(
+                        ds_counts, min_quota=self.stratify_min_quota
+                    )
+                    self.dataset_pools[key] = (ds_positions, ds_probs)
+                    logger.info(
+                        "All-cell balanced-quota %s: %d datasets, K=%d (min_ds=%d, floor=%s), "
+                        "sampling dynamically from all %d eligible cells.",
+                        label, len(ordered_ds), quota, int(ds_counts.min()),
+                        self.stratify_min_quota, len(rows),
+                    )
             self.stats["pool_seconds"] += perf_counter() - started
             logger.info("All-cell neighbor pool %s: %d eligible cells (no cap).", label, len(rows))
         return self.pools[key]
@@ -169,7 +204,14 @@ class AllCellNeighborSampler:
                     np.random if task_seeds is None
                     else np.random.RandomState(task_seeds[str(tasks.index[i])])
                 )
-                anchor = int(random.randint(len(ids)))
+                ds_info = self.dataset_pools.get(key)
+                if ds_info is not None:
+                    ds_positions, ds_probs = ds_info
+                    ds_idx = int(random.choice(len(ds_positions), p=ds_probs))
+                    positions = ds_positions[ds_idx]
+                    anchor = int(positions[int(random.randint(len(positions)))])
+                else:
+                    anchor = int(random.randint(len(ids)))
                 if task.n_cell == 1:
                     results[i] = (ids[anchor],)
                 else:
