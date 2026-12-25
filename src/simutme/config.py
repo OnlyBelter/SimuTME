@@ -63,6 +63,7 @@ DEFAULT_IMMUNE_STATE_MARKER_GENES = (
     'CD163', 'TNFAIP6',  'CD14',     'HLA-DRA',  'S100A4', 'PRDM1',  'XCL2',
     'TGFB1', 'TNFRSF14', 'TNFRSF18', 'SELL',     'TCF7',   'KLRB1',  'IL4',
     'STAT6', 'GATA3',    'IRF4',     'NR4A2',    'IFNG',   'CXCL13', 'CREM', 'STAT4',
+    'PECAM1', 'CDH5', 'KDR', 'FLT1', 'EMCN', 'FAP', 'FN1', 'PDGFRB', 'CD68', 'CSF1R',
 )
 
 DEFAULT_OUTPUT_MARKER_GENE_LIST = tuple(
