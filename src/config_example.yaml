@@ -139,6 +139,7 @@ parameters:
 datasets:
   SCT_N10_hnscc_07Jan_01:  # Dataset name
     dataset_type: "SCT"  # Type of dataset: "SCT" or "Mixed"
+    gene_list_selection: null  # Optional: null, "conservative", "balanced", or "strict"; creates a separately normalized SCT version for downstream Mixed references
     n_base_values: [30, 40, 50, 60, 70, 80, 90, 100]  # Optional per-profile SCT averaging depths
     n_samples: 10  # Number of bulk samples to simulate for each cell type
     sampling_method_gep: "n_neighbors"  # Required for SCT datasets: sampling method for finding single cells, either "random" or "n_neighbors"
@@ -190,7 +191,11 @@ datasets:
     sct_reference:
       source_type: "generated_dataset"  # Mixed only: reference an SCT dataset defined earlier in this YAML
       dataset_name: "SCT_N10_hnscc_07Jan_01"
-      version: "sorted_bulk_imputed"  # Select the imputed SCT output; requires apply_sorted_bulk_imputation: true on the referenced SCT dataset. Use "original" for its pre-imputation output.
+      version: "sorted_bulk_imputed"  # Select the imputed raw SCT output; requires apply_sorted_bulk_imputation: true on the referenced SCT dataset.
+      # Select "gene_list_conservative", "gene_list_balanced", or
+      # "gene_list_strict" when SCT gene-list selection is enabled.
+      # Add "_sorted_bulk_imputed" to the version when both selection and
+      # sorted-bulk imputation are enabled.
     n_samples: 100  # Number of bulk samples to simulate for each cell type
     sampling_method_prop: "dirichlet"  # Proportion sampling: 'segment', 'seg_random', 'sparse', 'random', 'dirichlet', 'mixed'
     gep_filtering: true  # Mixed dataset switch for GEP-level filtering during bulk generation

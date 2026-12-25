@@ -1,6 +1,6 @@
 [project]
 name = "simutme"
-version = "0.6.0"
+version = "0.7.0"
 description = "Single-cell-based tumor microenvironment bulk RNA-seq simulator"
 authors = [
     {name = "OnlyBelter",email = "onlybelter@outlook.com"}

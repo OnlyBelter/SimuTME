@@ -2,7 +2,7 @@ from importlib import import_module
 
 from .workflow import run_bulk_simulation, SimuConfig
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 _LEGACY_WORKFLOW_MODULES = {
     "_workflow_artifacts": ".workflow.artifacts",

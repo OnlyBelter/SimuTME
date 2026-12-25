@@ -30,6 +30,7 @@ from ..utility import (
 )
 from ..simulation import BulkGEPGenerator, SingleCellTypeGEPGenerator, GEPGenerationConfig
 from ..simulation.all_cell_neighbors import validate_cell_cap
+from ..simulation.gene_list_selection import resolve_gene_list_selection
 from ..simulation.comparison_pca import (
     RANDOMIZED_PCA_OVERSAMPLES,
     RANDOMIZED_PCA_POWER_ITERATIONS,
@@ -246,7 +247,15 @@ def run_bulk_simulation(dataset_name: str,
             raise ValueError(
                 '"neighbor_sampling_scheme" is only supported for SCT datasets.'
             )
+        if 'gene_list_selection' in params:
+            raise ValueError(
+                '"gene_list_selection" is only supported for SCT datasets.'
+            )
     else:
+        resolve_gene_list_selection(
+            params.get("gene_list_selection"),
+            f'SCT dataset "{dataset_name}"',
+        )
         if 'sct_dataset_version' in params:
             raise ValueError(
                 '"sct_dataset_version" is no longer supported. Use "sct_reference" for Mixed datasets.'
@@ -2572,4 +2581,3 @@ def _build_mixed_dataset_summary(
         write_json=_write_json_atomically,
         normalization_version=NORMALIZATION_VERSION,
     )
-

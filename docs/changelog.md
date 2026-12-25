@@ -4,6 +4,16 @@ This page records notable documentation, workflow, and implementation changes in
 `SimuTME`. Use it to track recent updates and to find the files and behaviors
 that changed on a given date.
 
+## December 25, 2026
+
+### v0.7.0 — TCGA-aligned SCT gene-list selection
+
+- Added optional `conservative`, `balanced`, and `strict` gene selection after
+  SCT generation, with fixed-point CPM renormalization and an auditable gene
+  list.
+- Preserved raw SCT outputs and added explicit selected-version references for
+  Mixed simulations.
+
 ## December 16, 2026
 
 ### v0.6.0 — Packaging, Correctness, Performance, and Architecture Refactor

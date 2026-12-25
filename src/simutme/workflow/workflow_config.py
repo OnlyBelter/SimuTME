@@ -51,6 +51,13 @@ from ..sct_imputation import run_sorted_bulk_guided_sct_imputation
 from ..simulation.sample_diversity import run_sct_sample_diversity_analysis
 from ..simulation.simu_helper import normalize_n_base_values
 from ..simulation.sampling_seeds import validate_seed
+from ..simulation.gene_list_selection import (
+    PRESETS as SCT_GENE_LIST_SELECTION_PRESETS,
+    gene_list_selection_version,
+    resolve_gene_list_selection,
+    selected_sct_imputed_version,
+    selected_sct_path,
+)
 from ..simulation.filtering import (
     FixedGeneFilter,
     NORMALIZATION_VERSION,
@@ -133,12 +140,26 @@ def _resolve_sct_aux_output_dir(
 
 
 def _resolve_mixed_sct_reference_version(version_value: Any, context: str) -> str:
-    version = str(version_value).strip()
-    allowed_versions = {"original", "sorted_bulk_imputed"}
-    if version not in allowed_versions:
+    if not isinstance(version_value, str):
         raise ValueError(
             f'Invalid "sct_reference.version" for {context}: '
-            f'{version_value!r}. Expected one of {sorted(allowed_versions)}.'
+            f'{version_value!r}. Expected "original", "sorted_bulk_imputed", '
+            "or an available gene-list-selected version."
+        )
+    version = str(version_value).strip()
+    allowed_versions = {"original", "sorted_bulk_imputed"}
+    selected_versions = {
+        gene_list_selection_version(preset)
+        for preset in SCT_GENE_LIST_SELECTION_PRESETS
+    } | {
+        selected_sct_imputed_version(preset)
+        for preset in SCT_GENE_LIST_SELECTION_PRESETS
+    }
+    if version not in allowed_versions | selected_versions:
+        raise ValueError(
+            f'Invalid "sct_reference.version" for {context}: '
+            f'{version_value!r}. Expected one of '
+            f'{sorted(allowed_versions | selected_versions)}.'
         )
     return version
 
@@ -166,6 +187,25 @@ def _register_statistics_inputs(dataset_name, params, config):
                 "original": original,
                 "sorted_bulk_imputed": imputed if source.get("apply_sorted_bulk_imputation") else None,
             }
+            preset = resolve_gene_list_selection(
+                source.get("gene_list_selection"),
+                f'SCT dataset "{name}"',
+            )
+            if preset is not None:
+                selected = selected_sct_path(original, preset)
+                config._generated_sct_outputs[name][
+                    gene_list_selection_version(preset)
+                ] = selected
+                if source.get("apply_sorted_bulk_imputation"):
+                    config._generated_sct_outputs[name][
+                        selected_sct_imputed_version(preset)
+                    ] = _build_sorted_bulk_imputed_sct_path(
+                        selected,
+                        source.get(
+                            "sorted_bulk_imputation_output_suffix",
+                            config.sorted_bulk_imputation_output_suffix,
+                        ),
+                    )
     source_name = params.get(
         "gene_filtering_correlation_reference_dataset",
         getattr(config, "gene_filtering_correlation_reference_dataset", None),
@@ -268,17 +308,25 @@ def _resolve_mixed_sct_dataset_path(
                 f'Mixed dataset "{dataset_name}" references SCT dataset "{referenced_dataset_name}" '
                 f'but no recorded outputs are available. Run the referenced SCT dataset first.'
             )
-        if requested_version == "original":
-            resolved_sct_path = generated_outputs["original"]
-        else:
-            resolved_sct_path = generated_outputs["sorted_bulk_imputed"]
-            if resolved_sct_path in (None, ""):
+        resolved_sct_path = generated_outputs.get(requested_version)
+        if resolved_sct_path in (None, ""):
+            if requested_version == "sorted_bulk_imputed":
                 raise ValueError(
                     f'Mixed dataset "{dataset_name}" requested the "sorted_bulk_imputed" version '
                     f'of SCT dataset "{referenced_dataset_name}", but that SCT dataset does not '
                     f'have an imputed output. Set `apply_sorted_bulk_imputation: true` for the '
                     f'referenced SCT dataset or use `version: "original"`.'
                 )
+            available = sorted(
+                version for version, path in generated_outputs.items()
+                if path not in (None, "")
+            )
+            raise ValueError(
+                f'Mixed dataset "{dataset_name}" requested SCT reference version '
+                f'"{requested_version}" from "{referenced_dataset_name}", but it was not '
+                f'generated. Available versions: {available}. Set '
+                f'"gene_list_selection" on the SCT dataset to generate a preset version.'
+            )
     else:
         raise ValueError(
             f'Invalid "sct_reference.source_type" for Mixed dataset "{dataset_name}": '
@@ -1440,4 +1488,3 @@ def _register_cached_mixed_outputs(
             else None
         ),
     }
-

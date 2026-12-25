@@ -51,6 +51,15 @@ from ..sct_imputation import run_sorted_bulk_guided_sct_imputation
 from ..simulation.sample_diversity import run_sct_sample_diversity_analysis
 from ..simulation.simu_helper import normalize_n_base_values
 from ..simulation.sampling_seeds import validate_seed
+from ..simulation.gene_list_selection import (
+    gene_list_selection_version,
+    resolve_gene_list_selection,
+    select_and_renormalize_sct,
+    selected_sct_imputed_version,
+    selected_sct_path,
+    validate_gene_selection_inputs,
+    validate_gene_selection_references,
+)
 from ..simulation.filtering import (
     FixedGeneFilter,
     NORMALIZATION_VERSION,
@@ -126,6 +135,27 @@ def _run_sct_simulation(
     simu_bulk_dir, resolved_stratify,
 ):
     """Generate and register an SCT dataset and its optional outputs."""
+    gene_list_preset = resolve_gene_list_selection(
+        params.get("gene_list_selection"),
+        f'SCT dataset "{dataset_name}"',
+    )
+    gene_selection_tcga_reference = None
+    if gene_list_preset is not None:
+        reference_value = _resolve_dataset_override(
+            params,
+            config,
+            "gep_filtering_reference_file",
+            getattr(config, "gep_filtering_reference_file", None),
+        )
+        gene_selection_tcga_reference = Path(
+            reference_value or config.tcga_merged_tpm_file_path
+        )
+        validate_gene_selection_references(
+            tcga_reference_path=gene_selection_tcga_reference,
+            cancer_type_path=config.tcga2cancer_type_file_path,
+            context=dataset_name,
+        )
+
     logging.info(f"   > Using Single-Cell-Type GEP Generation for {dataset_name}")
     resolved_selected_subtypes = _resolve_selected_subtypes_by_cell_type(
         params=params,
@@ -203,20 +233,68 @@ def _run_sct_simulation(
     else:
         logging.info(f"   > Single-Cell-Type GEP file exists: {generated_sct_fp}")
     current_sct_output_path = generated_sct_fp
-    imputed_sct_fp = None
-    if params.get('apply_sorted_bulk_imputation', False):
+    generated_outputs = {
+        "original": generated_sct_fp,
+        "sorted_bulk_imputed": None,
+    }
+    selected_fp = None
+    if gene_list_preset is not None:
+        selected_fp = selected_sct_path(generated_sct_fp, gene_list_preset)
+        validate_gene_selection_inputs(
+            sct_path=generated_sct_fp,
+            tcga_reference_path=gene_selection_tcga_reference,
+            cancer_type_path=config.tcga2cancer_type_file_path,
+            context=dataset_name,
+        )
+        selected_fp, selection_metadata, reused = select_and_renormalize_sct(
+            dataset_name=dataset_name,
+            source_sct_path=generated_sct_fp,
+            tcga_reference_path=gene_selection_tcga_reference,
+            cancer_type_path=config.tcga2cancer_type_file_path,
+            output_path=selected_fp,
+            preset=gene_list_preset,
+        )
+        selected_version = gene_list_selection_version(gene_list_preset)
+        generated_outputs[selected_version] = selected_fp
+        logging.info(
+            '   > SCT gene-list version "%s" %s: %s (%d genes)',
+            selected_version,
+            "reused" if reused else "created",
+            selected_fp,
+            selection_metadata["selected_gene_count"],
+        )
+        current_sct_output_path = selected_fp
+
+    if params.get("apply_sorted_bulk_imputation", False):
         imputed_sct_fp = _wf()._run_sorted_bulk_imputation_for_sct_dataset(
             dataset_name=dataset_name,
             generated_sct_fp=generated_sct_fp,
             params=params,
             config=config,
         )
+        generated_outputs["sorted_bulk_imputed"] = imputed_sct_fp
         current_sct_output_path = imputed_sct_fp
-        logging.info("   > Recorded imputed SCT dataset for %s: %s", dataset_name, imputed_sct_fp)
-    config._generated_sct_outputs[dataset_name] = {
-        "original": generated_sct_fp,
-        "sorted_bulk_imputed": imputed_sct_fp,
-    }
+        logging.info(
+            "   > Recorded imputed SCT dataset for %s: %s",
+            dataset_name,
+            imputed_sct_fp,
+        )
+        if selected_fp is not None:
+            selected_version = gene_list_selection_version(gene_list_preset)
+            imputed_selected_fp = _wf()._run_sorted_bulk_imputation_for_sct_dataset(
+                dataset_name=f"{dataset_name}_{selected_version}",
+                generated_sct_fp=selected_fp,
+                params=params,
+                config=config,
+            )
+            generated_outputs[selected_sct_imputed_version(gene_list_preset)] = (
+                imputed_selected_fp
+            )
+            current_sct_output_path = imputed_selected_fp
+    elif selected_fp is not None:
+        current_sct_output_path = selected_fp
+
+    config._generated_sct_outputs[dataset_name] = generated_outputs
     _wf()._run_sample_diversity_for_sct_dataset(
         dataset_name=dataset_name,
         params=params,
@@ -371,4 +449,3 @@ def _run_sorted_bulk_imputation_for_sct_dataset(
             )
         ),
     )
-
