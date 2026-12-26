@@ -89,7 +89,7 @@ def _normalize_reference_groups(
     cancer_types: pd.Series,
     genes: list[str],
     selected_cancers: list[str] | None,
-) -> tuple[dict[str, np.ndarray], dict[str, int]]:
+) -> tuple[dict[str, np.ndarray], dict[str, int], list[str], list[str]]:
     labels = cancer_types.reindex(reference_linear.index)
     valid = labels.notna()
     reference_linear = reference_linear.loc[valid]
@@ -101,11 +101,18 @@ def _normalize_reference_groups(
     if reference_linear.empty:
         raise ValueError("Mixed QC has no reference samples after cancer-type selection.")
     missing = [gene for gene in genes if gene not in reference_linear.columns]
+    shared_genes = [gene for gene in genes if gene in reference_linear.columns]
     if missing:
-        raise ValueError(
-            "Mixed QC reference is missing final genes: "
-            f"{missing[:10]} (missing {len(missing)} total)."
+        logger.warning(
+            "Mixed QC reference is missing %d/%d final genes (%s); continuing "
+            "with %d shared genes for alignment metrics.",
+            len(missing),
+            len(genes),
+            ", ".join(missing[:10]),
+            len(shared_genes),
         )
+    if not shared_genes:
+        raise ValueError("Mixed QC reference has no genes in common with the final dataset.")
 
     groups: dict[str, np.ndarray] = {}
     counts: dict[str, int] = {}
@@ -114,14 +121,14 @@ def _normalize_reference_groups(
         if not len(rows):
             continue
         normalized_log = _renormalize_log2_cpm(
-            reference_linear.iloc[rows].loc[:, genes].to_numpy(),
+            reference_linear.iloc[rows].loc[:, shared_genes].to_numpy(),
             f"Reference {cancer}",
         )
         groups[cancer] = normalized_log
         counts[cancer] = int(len(rows))
     if not groups:
         raise ValueError("Mixed QC reference has no cancer-type groups.")
-    return groups, counts
+    return groups, counts, shared_genes, missing
 
 
 def _sample_balanced_reference(
@@ -161,6 +168,7 @@ def _balanced_pca_auc(
     if len(genes) < 2:
         return None, {
             "status": "insufficient_features",
+            "gene_count": int(len(genes)),
             "simulated_sample_count": int(min(int(bulk.n_obs), n)),
             "reference_sample_count": int(len(reference)),
             "reference_samples_by_cancer_type": ref_counts,
@@ -168,6 +176,7 @@ def _balanced_pca_auc(
     if n < 10:
         return None, {
             "status": "insufficient_samples",
+            "gene_count": int(len(genes)),
             "simulated_sample_count": int(min(int(bulk.n_obs), n)),
             "reference_sample_count": int(len(reference)),
             "reference_samples_by_cancer_type": ref_counts,
@@ -204,6 +213,7 @@ def _balanced_pca_auc(
     )[:, 1]
     return float(roc_auc_score(y, probabilities)), {
         "status": "computed",
+        "gene_count": int(len(genes)),
         "simulated_sample_count": int(n),
         "reference_sample_count": int(n),
         "reference_samples_by_cancer_type": ref_counts,
@@ -302,24 +312,30 @@ def build_mixed_qc_report(
         if not np.allclose(row_sums, 1.0, rtol=0.0, atol=QC_FRACTION_TOLERANCE):
             raise ValueError("Mixed QC fraction rows do not sum to one within tolerance.")
 
-        reference_groups, reference_counts = _normalize_reference_groups(
+        (
+            reference_groups,
+            reference_counts,
+            alignment_genes,
+            missing_reference_genes,
+        ) = _normalize_reference_groups(
             reference_linear,
             reference_cancer_types,
             genes,
             selected_cancers,
         )
+        alignment_positions = pd.Index(genes).get_indexer(alignment_genes)
         reference_means = np.vstack(
             [values.mean(axis=0, dtype=np.float64) for values in reference_groups.values()]
         )
         reference_mean = reference_means.mean(axis=0, dtype=np.float64)
 
-        simulated_sum = np.zeros(len(genes), dtype=np.float64)
+        simulated_sum = np.zeros(len(alignment_genes), dtype=np.float64)
         for start in range(0, int(bulk.n_obs), QC_READ_BLOCK_ROWS):
             stop = min(start + QC_READ_BLOCK_ROWS, int(bulk.n_obs))
             values = bulk.X[start:stop]
             if hasattr(values, "toarray"):
                 values = values.toarray()
-            logged = np.asarray(values, dtype=np.float32)
+            logged = np.asarray(values[:, alignment_positions], dtype=np.float32)
             linear = np.maximum(np.exp2(logged) - 1.0, 0.0)
             normalized_log = _renormalize_log2_cpm(linear, "Simulated")
             simulated_sum += normalized_log.sum(axis=0, dtype=np.float64)
@@ -370,7 +386,7 @@ def build_mixed_qc_report(
         }
         balanced_auc, auc_metadata = _balanced_pca_auc(
             bulk,
-            genes,
+            alignment_genes,
             reference_groups,
             seed=int(random_seed),
             max_samples_per_class=int(max_samples_per_class),
@@ -392,6 +408,18 @@ def build_mixed_qc_report(
         **cell_fraction_metrics,
     }
     warnings = _warn_on_thresholds(metrics, warning_thresholds)
+    if missing_reference_genes:
+        warnings.append({
+            "metric": "reference_gene_coverage",
+            "status": "warn",
+            "missing_gene_count": int(len(missing_reference_genes)),
+            "missing_genes": missing_reference_genes,
+            "used_gene_count": int(len(alignment_genes)),
+            "description": (
+                "Gene alignment metrics and PCA use genes shared by the Mixed "
+                "dataset and reference."
+            ),
+        })
     report = {
         "schema_version": QC_REPORT_VERSION,
         "dataset_name": dataset_name,
@@ -406,6 +434,14 @@ def build_mixed_qc_report(
         },
         "sample_count": int(len(sample_ids)),
         "gene_count": int(len(genes)),
+        "gene_mean_alignment_gene_count": int(len(alignment_genes)),
+        "reference_gene_alignment": {
+            "status": "warn" if missing_reference_genes else "complete",
+            "mixed_gene_count": int(len(genes)),
+            "shared_gene_count": int(len(alignment_genes)),
+            "missing_reference_gene_count": int(len(missing_reference_genes)),
+            "missing_reference_genes": missing_reference_genes,
+        },
         "ordered_gene_hash": ordered_gene_hash(genes),
         "reference_cancer_types": list(reference_groups),
         "reference_sample_counts_by_cancer_type": reference_counts,
@@ -477,7 +513,7 @@ def build_mixed_qc_report(
     gene_metrics_path = result_dir / "mixed_qc_gene_metrics.csv"
     _write_json(report_path, report)
     gene_metrics = pd.DataFrame({
-        "gene_name": genes,
+        "gene_name": alignment_genes,
         "simulated_mean_log2_cpm": simulated_mean,
         "reference_mean_log2_cpm": reference_mean,
         "delta_mean_log2_cpm": delta,

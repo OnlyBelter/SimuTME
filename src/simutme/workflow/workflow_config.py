@@ -571,6 +571,7 @@ class SimuConfig:
     n_subgroup: int | None = None
     gene_filtering_enabled_default: bool = False
     always_keep_core_marker_genes: bool = False
+    exclude_platform_blacklist: bool = False
     gene_filtering_reference_file: Path | None = None
     gene_filtering_type: str | None = None
     gene_filtering_quantile_range: List[float] | None = None
@@ -668,6 +669,10 @@ class SimuConfig:
         if not isinstance(self.always_keep_core_marker_genes, bool):
             raise ValueError(
                 '"parameters.always_keep_core_marker_genes" must be a boolean.'
+            )
+        if not isinstance(self.exclude_platform_blacklist, bool):
+            raise ValueError(
+                '"parameters.exclude_platform_blacklist" must be a boolean.'
             )
         if self.n_subgroup is not None and (
             isinstance(self.n_subgroup, bool)
@@ -886,6 +891,7 @@ class ResolvedGeneFilteringParams:
     comparison_pca_threads: int = 4
     always_keep_core_marker_genes: bool = False
     output_marker_genes: Tuple[str, ...] = ()
+    exclude_platform_blacklist: bool = False
 
 
 def _resolve_optional_path_value(value: Any) -> str | None:
@@ -1276,6 +1282,14 @@ def _resolve_gene_filtering_params(
     )
     if not isinstance(always_keep_core_marker_genes, bool):
         raise ValueError('"always_keep_core_marker_genes" must be a boolean.')
+    exclude_platform_blacklist = _resolve_dataset_override(
+        params,
+        config,
+        "exclude_platform_blacklist",
+        getattr(config, "exclude_platform_blacklist", False),
+    )
+    if not isinstance(exclude_platform_blacklist, bool):
+        raise ValueError('"exclude_platform_blacklist" must be a boolean.')
     output_marker_genes = (
         _wf().DEFAULT_OUTPUT_MARKER_GENE_LIST
         if enabled and always_keep_core_marker_genes
@@ -1318,6 +1332,7 @@ def _resolve_gene_filtering_params(
         reference_variance_threshold=variance_threshold,
         always_keep_core_marker_genes=always_keep_core_marker_genes,
         output_marker_genes=output_marker_genes,
+        exclude_platform_blacklist=exclude_platform_blacklist,
     )
     if len(resolved.pca_figsize) != 2:
         raise ValueError('"gene_filtering_pca_figsize" must contain exactly two values.')

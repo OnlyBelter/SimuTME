@@ -86,6 +86,39 @@ def test_mixed_qc_writes_alignment_metrics_and_advisory_status(tmp_path: Path):
     assert "delta_mean_log2_cpm__B" in gene_metrics.columns
 
 
+def test_mixed_qc_warns_and_continues_when_reference_lacks_final_genes(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+):
+    h5ad_path, fraction_path, reference, labels, genes = _write_qc_inputs(tmp_path)
+    reference = reference.drop(columns=["G4"])
+
+    report = build_mixed_qc_report(
+        dataset_name="Mixed_Test",
+        bulk_h5ad_path=h5ad_path,
+        cell_fraction_path=fraction_path,
+        reference_linear=reference,
+        reference_cancer_types=labels,
+        selected_cancers=None,
+        result_dir=tmp_path / "results",
+    )
+
+    assert report["reference_gene_alignment"] == {
+        "status": "warn",
+        "mixed_gene_count": len(genes),
+        "shared_gene_count": len(genes) - 1,
+        "missing_reference_gene_count": 1,
+        "missing_reference_genes": ["G4"],
+    }
+    assert report["gene_mean_alignment_gene_count"] == len(genes) - 1
+    assert report["balanced_pca"]["gene_count"] == len(genes) - 1
+    assert report["warnings"][-1]["metric"] == "reference_gene_coverage"
+    assert report["warnings"][-1]["missing_genes"] == ["G4"]
+    assert "continuing with 3 shared genes" in caplog.text
+    gene_metrics = pd.read_csv(tmp_path / "results" / "mixed_qc_gene_metrics.csv")
+    assert gene_metrics["gene_name"].tolist() == genes[:-1]
+
+
 def test_mixed_qc_auc_is_deterministic(tmp_path: Path):
     h5ad_path, fraction_path, reference, labels, _ = _write_qc_inputs(tmp_path)
     kwargs = dict(

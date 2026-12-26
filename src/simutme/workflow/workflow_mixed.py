@@ -30,7 +30,10 @@ from ..utility import (
 )
 from ..simulation import BulkGEPGenerator, SingleCellTypeGEPGenerator, GEPGenerationConfig
 from ..simulation.all_cell_neighbors import validate_cell_cap
-from ..simulation.gene_list_selection import resolve_gene_list_selection
+from ..simulation.gene_list_selection import (
+    PLATFORM_BLACKLIST_PATTERN,
+    resolve_gene_list_selection,
+)
 from ..simulation.mixed_qc import build_mixed_qc_report
 from ..simulation.comparison_pca import (
     RANDOMIZED_PCA_OVERSAMPLES,
@@ -2491,6 +2494,32 @@ def _prepare_fixed_gene_filter(dataset_name, sct_file, cell_types, gep, gene, co
                 f"{missing[:5]}."
             )
         reference_cancer_types = reference_cancer_types.astype(str)
+    platform_blacklist_metadata = {}
+    if getattr(gene, "exclude_platform_blacklist", False):
+        kept_reference_genes = [
+            gene_name
+            for gene_name in reference.columns
+            if not PLATFORM_BLACKLIST_PATTERN.search(str(gene_name))
+        ]
+        removed_blacklist_count = len(reference.columns) - len(kept_reference_genes)
+        if not kept_reference_genes:
+            raise ValueError(
+                f'Filtering reference for Mixed dataset "{dataset_name}" has no genes '
+                "remaining after excluding platform blacklist genes."
+            )
+        reference = normalize_selected(reference, kept_reference_genes, "Reference")
+        platform_blacklist_metadata = {
+            "exclude_platform_blacklist": True,
+            "platform_blacklist_pattern": PLATFORM_BLACKLIST_PATTERN.pattern,
+            "platform_blacklist_removed_n_genes": removed_blacklist_count,
+        }
+        logging.info(
+            'Mixed dataset "%s": excluded %d platform-blacklist genes from the '
+            "filtering reference and renormalized %d remaining genes to linear TPM.",
+            dataset_name,
+            removed_blacklist_count,
+            len(kept_reference_genes),
+        )
     variance_metadata = {}
     variance_table = None
     threshold = gene.reference_variance_threshold
@@ -2580,6 +2609,10 @@ def _prepare_fixed_gene_filter(dataset_name, sct_file, cell_types, gep, gene, co
             "requested": list(output_marker_genes),
             "available": available_output_marker_genes,
         }
+    space.platform_blacklist_metadata = platform_blacklist_metadata
+    if platform_blacklist_metadata:
+        space.pca_identity.update(platform_blacklist_metadata)
+        space.identity.update(platform_blacklist_metadata)
     space.reference_variance_metadata = variance_metadata
     if variance_metadata:
         space.pca_identity.update(variance_metadata)

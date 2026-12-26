@@ -61,6 +61,7 @@ def _write_statistics_summary(path, dataset_name, generation, generator,
         "filtering_identity": space.identity,
         "generation": generation_settings,
         "gene_filtering": vars(gene_filtering),
+        **getattr(space, "platform_blacklist_metadata", {}),
         **getattr(space, "reference_variance_metadata", {}),
         **space.stats(),
     }
@@ -441,6 +442,9 @@ def _build_mixed_dataset_summary(
         "always_keep_core_marker_genes": bool(
             getattr(gene_filtering, "always_keep_core_marker_genes", False)
         ) if gene_filtering.enabled else False,
+        "exclude_platform_blacklist": bool(
+            getattr(gene_filtering, "exclude_platform_blacklist", False)
+        ) if (gep_filtering.enabled or gene_filtering.enabled) else False,
         "gene_filtering_reference_variance_threshold": gene_filtering.reference_variance_threshold,
         "gene_filtering_correlation_reference_dataset": gene_filtering.correlation_reference_dataset,
         "filtered_bulk_gep_file": postprocess_outputs.get("filtered_bulk_gep_file"),
@@ -497,6 +501,7 @@ def _build_mixed_dataset_summary(
             getattr(filtering_space, "reference_sample_count", None)
             if gep_filtering.enabled else None
         )
+        summary.update(getattr(filtering_space, "platform_blacklist_metadata", {}))
         summary.update(getattr(filtering_space, "reference_variance_metadata", {}))
         summary_filtering_identity = json.loads(
             json.dumps(filtering_space.identity, default=str)
