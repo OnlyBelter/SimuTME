@@ -23,6 +23,7 @@ def _write_screening_inputs(tmp_path: Path):
     genes = [
         "BASE",
         "MT-CO1",
+        "RPLP0",
         "TCGA_OOD",
         "SCT_OOD",
         "HNSC_OOD",
@@ -39,6 +40,7 @@ def _write_screening_inputs(tmp_path: Path):
             row = {
                 "BASE": 700_000.0,
                 "MT-CO1": 2_000.0,
+                "RPLP0": 2_000.0,
                 "TCGA_OOD": 100.0,
                 "SCT_OOD": 20_000.0,
                 "HNSC_OOD": 100.0,
@@ -73,6 +75,7 @@ def _write_screening_inputs(tmp_path: Path):
             row = {
                 "BASE": 700_000.0,
                 "MT-CO1": 20_000.0,
+                "RPLP0": 2_000.0,
                 "TCGA_OOD": 20_000.0,
                 "SCT_OOD": 100.0,
                 "HNSC_OOD": 100.0,
@@ -134,12 +137,26 @@ def test_selection_writes_preserved_raw_and_renormalized_derived_sct(tmp_path: P
     selected = ad.read_h5ad(output)
     selected_genes = set(selected.var_names.astype(str))
     assert "MT-CO1" not in selected_genes
+    assert "RPLP0" not in selected_genes
     assert "TCGA_OOD" not in selected_genes
     assert "SCT_OOD" not in selected_genes
     assert "HNSC_OOD" not in selected_genes
     assert "DEAD" not in selected_genes
     assert "PECAM1" in selected_genes
     assert selected.obs_names.tolist() == raw_obs_names
+    audit = pd.read_csv(metadata["audit_path"])
+    tcga_ood = audit.set_index("gene_name").loc["TCGA_OOD"]
+    assert tcga_ood["decision_iteration"] >= 1
+    assert bool(tcga_ood["criterion_pan_above_sct_envelope"])
+    assert np.isfinite(tcga_ood["max_tcga_mean_tpm"])
+    assert tcga_ood["sct_envelope_high_q95"] > 0
+    blacklisted = audit.set_index("gene_name").loc["RPLP0"]
+    assert blacklisted["decision_iteration"] == 0
+    assert blacklisted["triggered_criteria"] == "platform_blacklist"
+    assert pd.isna(blacklisted["max_tcga_mean_tpm"])
+    base = audit.set_index("gene_name").loc["BASE"]
+    assert base["decision_iteration"] >= 1
+    assert "top_tcga_expression" in metadata["gene_audit_report_paths"]
 
     selected_linear = np.maximum(np.exp2(selected.X.astype(np.float32)) - 1.0, 0.0)
     assert np.allclose(selected_linear.sum(axis=1), 1e6, rtol=1e-5, atol=1.0)
@@ -159,6 +176,70 @@ def test_selection_writes_preserved_raw_and_renormalized_derived_sct(tmp_path: P
     assert reused is True
     assert cached_metadata == metadata
 
+
+def test_selection_preserves_explicit_protected_genes_and_reports_gmt_rankings(tmp_path: Path):
+    sct_path, tcga_path, cancer_path, _ = _write_screening_inputs(tmp_path)
+    gmt_path = tmp_path / "pathways.gmt"
+    gmt_path.write_text(
+        "HIGH_COVERAGE\tdesc\tTCGA_OOD\tHNSC_OOD\tBASE\n"
+        "SECOND_PATHWAY\tdesc\tTCGA_OOD\tSCT_OOD\n",
+        encoding="utf-8",
+    )
+    output_path = selected_sct_path(sct_path, "balanced")
+
+    output, metadata, reused = select_and_renormalize_sct(
+        dataset_name="SCT_Protected",
+        source_sct_path=sct_path,
+        tcga_reference_path=tcga_path,
+        cancer_type_path=cancer_path,
+        output_path=output_path,
+        preset="balanced",
+        additional_protected_genes=["DEAD", "MT-CO1", "UNAVAILABLE"],
+        public_gene_set_files={"toy_pathways": gmt_path},
+        audit_top_n=5,
+    )
+
+    assert not reused
+    selected = ad.read_h5ad(output)
+    selected_genes = set(selected.var_names.astype(str))
+    assert {"DEAD", "MT-CO1"}.issubset(selected_genes)
+    assert "RPLP0" not in selected_genes
+    assert "UNAVAILABLE" in metadata["unavailable_protected_genes"]
+
+    audit = pd.read_csv(metadata["audit_path"]).set_index("gene_name")
+    assert bool(audit.loc["DEAD", "protected_rescued"])
+    assert bool(audit.loc["DEAD", "criterion_dead"])
+    assert audit.loc["DEAD", "decision_iteration"] >= 1
+    assert np.isfinite(audit.loc["DEAD", "max_tcga_mean_tpm"])
+    assert bool(audit.loc["MT-CO1", "protected_rescued"])
+    assert bool(audit.loc["MT-CO1", "criterion_platform_blacklist"])
+    pathway_path = Path(metadata["gene_audit_report_paths"]["top_pathway_toy_pathways"])
+    top_pathway = pd.read_csv(pathway_path)
+    assert "TCGA_OOD" in top_pathway["gene_name"].tolist()
+    assert not set(top_pathway["gene_name"]) & {"DEAD", "MT-CO1"}
+    expression_path = Path(
+        metadata["gene_audit_report_paths"]["top_tcga_expression"]
+    )
+    assert "pathway_membership_count_toy_pathways" in pd.read_csv(
+        expression_path
+    ).columns
+
+    with gmt_path.open("a", encoding="utf-8") as handle:
+        handle.write("THIRD_PATHWAY\tdesc\tTCGA_OOD\n")
+    _, refreshed_metadata, reused = select_and_renormalize_sct(
+        dataset_name="SCT_Protected",
+        source_sct_path=sct_path,
+        tcga_reference_path=tcga_path,
+        cancer_type_path=cancer_path,
+        output_path=output_path,
+        preset="balanced",
+        additional_protected_genes=["DEAD", "MT-CO1", "UNAVAILABLE"],
+        public_gene_set_files={"toy_pathways": gmt_path},
+        audit_top_n=5,
+    )
+    assert not reused
+    refreshed_audit = pd.read_csv(refreshed_metadata["audit_path"]).set_index("gene_name")
+    assert refreshed_audit.loc["TCGA_OOD", "pathway_membership_count_toy_pathways"] == 3
 
 def test_selection_fails_when_reference_file_is_missing(tmp_path: Path):
     sct_path, _, cancer_path, _ = _write_screening_inputs(tmp_path)
@@ -278,6 +359,11 @@ def test_sct_post_step_registers_selected_version_before_mixed(
         workflow_module,
         "_run_sample_diversity_for_sct_dataset",
         lambda **kwargs: None,
+    )
+    monkeypatch.setattr(
+        workflow_sct,
+        "_publish_sct_manifest",
+        lambda **kwargs: tmp_path / "dataset_manifest.json",
     )
     monkeypatch.setattr(
         workflow_module,

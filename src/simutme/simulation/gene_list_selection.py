@@ -13,9 +13,12 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
+from .gene_sets import load_named_gmt_files, ordered_gene_hash
+
 logger = logging.getLogger(__name__)
 
-GENE_LIST_SELECTION_VERSION = "tcga-sct-convex-envelope-v2"
+GENE_LIST_SELECTION_VERSION = "tcga-sct-convex-envelope-v3"
+GENE_LIST_AUDIT_SCHEMA_VERSION = 2
 
 PLATFORM_BLACKLIST_PATTERN = re.compile(
     r"^(?:MT-|RPS|RPL|MRPS|MRPL|HB[ABDGQZM]|MTRNR)|"
@@ -111,6 +114,70 @@ def _gene_list_path(output_path: Path) -> Path:
 
 def _audit_path(output_path: Path) -> Path:
     return output_path.with_name(f"{output_path.stem}.audit.csv")
+
+
+def _safe_report_stem(name: str) -> str:
+    sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name)).strip("._")
+    return sanitized or "gene_set"
+
+
+def _write_csv_atomically(frame: pd.DataFrame, path: Path) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    frame.to_csv(temporary, index=False)
+    temporary.replace(path)
+
+
+def _write_gene_audit_reports(
+    *,
+    audit: pd.DataFrame,
+    output_path: Path,
+    public_gene_set_files: dict[str, Path],
+    audit_top_n: int,
+) -> tuple[pd.DataFrame, dict[str, str]]:
+    """Add pathway evidence and write ranked reports for removed genes."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    gene_sets_by_catalog = load_named_gmt_files(public_gene_set_files)
+    for catalog_name, pathways in gene_sets_by_catalog.items():
+        gene_to_pathways: dict[str, list[str]] = {}
+        for pathway_name, pathway_genes in pathways.items():
+            for gene in pathway_genes:
+                gene_to_pathways.setdefault(gene, []).append(pathway_name)
+        count_column = f"pathway_membership_count_{_safe_report_stem(catalog_name)}"
+        names_column = f"pathway_names_{_safe_report_stem(catalog_name)}"
+        memberships = audit["gene_name"].astype(str).map(
+            lambda gene: gene_to_pathways.get(gene, [])
+        )
+        audit[count_column] = memberships.map(len).astype(int)
+        audit[names_column] = memberships.map(lambda names: ";".join(names))
+
+    removed = audit.loc[~audit["selected"].astype(bool)].copy()
+    report_paths: dict[str, str] = {}
+    expression_path = output_path.with_name(
+        f"{output_path.stem}.removed_top_tcga_expression.csv"
+    )
+    expression_top = removed.sort_values(
+        ["max_tcga_mean_tpm", "gene_name"],
+        ascending=[False, True],
+        na_position="last",
+        kind="mergesort",
+    ).head(audit_top_n)
+    _write_csv_atomically(expression_top, expression_path)
+    report_paths["top_tcga_expression"] = str(expression_path.resolve())
+
+    for catalog_name in gene_sets_by_catalog:
+        count_column = f"pathway_membership_count_{_safe_report_stem(catalog_name)}"
+        ranked = audit.loc[~audit["selected"].astype(bool) & (audit[count_column] > 0)].copy()
+        ranked = ranked.sort_values(
+            [count_column, "gene_name"],
+            ascending=[False, True],
+            kind="mergesort",
+        ).head(audit_top_n)
+        report_path = output_path.with_name(
+            f"{output_path.stem}.removed_top_pathway_{_safe_report_stem(catalog_name)}.csv"
+        )
+        _write_csv_atomically(ranked, report_path)
+        report_paths[f"top_pathway_{catalog_name}"] = str(report_path.resolve())
+    return audit, report_paths
 
 
 def _file_identity(path: Path) -> dict[str, Any]:
@@ -212,13 +279,17 @@ def _preset_selection(
     sct: ad.AnnData,
     tcga: pd.DataFrame,
     cancer_types: pd.Series,
-) -> tuple[list[str], pd.DataFrame, list[int], list[str]]:
+    additional_protected_genes: list[str] | None = None,
+) -> tuple[list[str], pd.DataFrame, list[int], list[str], list[str]]:
     thresholds = PRESETS[preset]
-    protected = _read_protected_markers()
+    default_protected = _read_protected_markers()
+    custom_protected = set(additional_protected_genes or ())
+    protected = default_protected.union(custom_protected)
     sct_positions = {str(gene): i for i, gene in enumerate(sct.var_names)}
     common_genes = [gene for gene in gene_names if gene in tcga.columns]
     if not common_genes:
         raise ValueError("TCGA TPM and SCT contain no shared gene symbols.")
+    unavailable_protected = sorted(protected.difference(common_genes))
 
     tcga = tcga.loc[cancer_types.index, common_genes]
     tcga_groups = {
@@ -253,18 +324,45 @@ def _preset_selection(
 
     tcga_values = tcga.to_numpy(dtype=np.float32, copy=True)
     sct_matrix = sct.X
-    keep = np.asarray(
-        [not bool(PLATFORM_BLACKLIST_PATTERN.match(gene)) for gene in common_genes],
+    blacklisted = np.asarray(
+        [bool(PLATFORM_BLACKLIST_PATTERN.match(gene)) for gene in common_genes],
         dtype=bool,
     )
+    protected_mask = np.asarray([gene in protected for gene in common_genes], dtype=bool)
+    keep = ~blacklisted | protected_mask
     reasons = np.full(len(common_genes), "keep", dtype=object)
-    reasons[~keep] = "T1_platform_blacklist"
+    reasons[blacklisted & ~protected_mask] = "T1_platform_blacklist"
     history = [int(keep.sum())]
-    rescued: set[str] = set()
-    metric_store: dict[str, np.ndarray] = {}
+    rescued: set[str] = {
+        gene for gene, is_blacklisted, is_protected in zip(
+            common_genes, blacklisted, protected_mask
+        )
+        if is_blacklisted and is_protected
+    }
+    decision_iteration = np.full(len(common_genes), -1, dtype=np.int32)
+    criterion_names = (
+        "platform_blacklist",
+        "dead",
+        "absent_from_sct",
+        "absent_from_tcga",
+        "pan_above_sct_envelope",
+        "pan_below_sct_envelope",
+        "cancer_specific_ood",
+        "hyper_abundant_tpm",
+    )
+    triggered = {
+        name: np.zeros(len(common_genes), dtype=bool)
+        for name in criterion_names
+    }
+    decision_criteria: list[str] = [""] * len(common_genes)
+    audit_evidence: dict[str, list[Any]] = {}
+    for gene_index in np.flatnonzero(blacklisted):
+        decision_iteration[gene_index] = 0
+        triggered["platform_blacklist"][gene_index] = True
+        decision_criteria[gene_index] = "platform_blacklist"
     cancer_names = list(tcga_groups)
 
-    for _ in range(thresholds["max_iters"]):
+    for iteration in range(1, thresholds["max_iters"] + 1):
         gene_indices = np.flatnonzero(keep)
         _, sct_median, sct_q95, _ = _group_statistics(
             sct_matrix, sct_groups, sct_cell_types, gene_indices, is_log2_cpm=True
@@ -324,48 +422,87 @@ def _preset_selection(
             )
         )
         hyper_abundant = max_tcga_tpm > thresholds["hyper_abundant_tpm_cap"]
+        tcga_high_count = (
+            tcga_median >= thresholds["sct_absent_tcga_med"]
+        ).sum(axis=0)
+        tcga_low_count = (tcga_median < 0.5).sum(axis=0)
+        criterion_masks = {
+            "dead": dead,
+            "absent_from_sct": absent_from_sct,
+            "absent_from_tcga": absent_from_tcga,
+            "pan_above_sct_envelope": pan_above,
+            "pan_below_sct_envelope": pan_below,
+            "cancer_specific_ood": cancer_specific_ood,
+            "hyper_abundant_tpm": hyper_abundant,
+        }
         drop = (
             dead | absent_from_sct | absent_from_tcga | pan_above | pan_below
             | cancer_specific_ood | hyper_abundant
         )
+        evidence = {
+            "sct_envelope_low_median": envelope_low_median,
+            "sct_envelope_high_median": envelope_high_median,
+            "sct_envelope_high_q95": envelope_high_q95,
+            "max_excess_above_sct_q95": excess_above_q95.max(axis=0),
+            "n_cancers_above_sct_envelope": (
+                excess_above_median > thresholds["pan_above_med_excess"]
+            ).sum(axis=0),
+            "max_tcga_mean_tpm": max_tcga_tpm,
+            "n_cancers_tcga_median_above_sct_absent_threshold": tcga_high_count,
+            "n_cancers_tcga_median_below_0p5": tcga_low_count,
+            "sct_median_across_types": sct_median_across_types,
+            "worst_cancer_above_sct_q95": [
+                cancer_names[i] for i in excess_above_q95.argmax(axis=0)
+            ],
+        }
+        for name, values in evidence.items():
+            if name not in audit_evidence:
+                if name == "worst_cancer_above_sct_q95":
+                    audit_evidence[name] = [""] * len(common_genes)
+                else:
+                    audit_evidence[name] = [np.nan] * len(common_genes)
+            for local_idx, global_idx in enumerate(gene_indices):
+                if decision_iteration[global_idx] >= 0:
+                    continue
+                audit_evidence[name][global_idx] = values[local_idx]
+
         next_keep = keep.copy()
         for local_idx in np.flatnonzero(drop):
             global_idx = gene_indices[local_idx]
             gene = common_genes[global_idx]
-            if gene in protected and not dead[local_idx]:
-                rescued.add(gene)
+            matched_criteria = [
+                criterion
+                for criterion in criterion_names[1:]
+                if criterion_masks[criterion][local_idx]
+            ]
+            if decision_iteration[global_idx] < 0:
+                decision_iteration[global_idx] = iteration
+                decision_criteria[global_idx] = "|".join(matched_criteria)
+                for criterion in matched_criteria:
+                    triggered[criterion][global_idx] = True
+                if dead[local_idx]:
+                    primary_reason = "T2a_unexpressed_both"
+                elif absent_from_sct[local_idx]:
+                    primary_reason = "T2b_absent_in_SCT"
+                elif absent_from_tcga[local_idx]:
+                    primary_reason = "T2c_absent_in_TCGA"
+                elif pan_above[local_idx]:
+                    primary_reason = "T3a_pan_above_SCT_env"
+                elif pan_below[local_idx]:
+                    primary_reason = "T3b_pan_below_SCT_env"
+                elif cancer_specific_ood[local_idx]:
+                    primary_reason = "T4a_cancer_specific_OOD"
+                else:
+                    primary_reason = "T4b_hyper_abundant_TPM_cap"
+                if gene in protected:
+                    rescued.add(gene)
+                else:
+                    reasons[global_idx] = primary_reason
+            if gene in protected:
                 continue
             next_keep[global_idx] = False
-            if dead[local_idx]:
-                reasons[global_idx] = "T2a_unexpressed_both"
-            elif absent_from_sct[local_idx]:
-                reasons[global_idx] = "T2b_absent_in_SCT"
-            elif absent_from_tcga[local_idx]:
-                reasons[global_idx] = "T2c_absent_in_TCGA"
-            elif pan_above[local_idx]:
-                reasons[global_idx] = "T3a_pan_above_SCT_env"
-            elif pan_below[local_idx]:
-                reasons[global_idx] = "T3b_pan_below_SCT_env"
-            elif cancer_specific_ood[local_idx]:
-                reasons[global_idx] = "T4a_cancer_specific_OOD"
-            else:
-                reasons[global_idx] = "T4b_hyper_abundant_TPM_cap"
 
         history.append(int(next_keep.sum()))
-        metric_store = {
-            "gene_indices": gene_indices,
-            "sct_envelope_high_median": envelope_high_median,
-            "sct_envelope_low_median": envelope_low_median,
-            "sct_envelope_high_q95": envelope_high_q95,
-            "max_excess_above_q95": excess_above_q95.max(axis=0),
-            "max_tcga_mean_tpm": max_tcga_tpm,
-            "n_cancers_above_envelope": (
-                excess_above_median > thresholds["pan_above_med_excess"]
-            ).sum(axis=0),
-            "worst_cancer": [
-                cancer_names[i] for i in excess_above_q95.argmax(axis=0)
-            ],
-        }
         if np.array_equal(next_keep, keep):
             break
         keep = next_keep
@@ -375,49 +512,40 @@ def _preset_selection(
             f'{thresholds["max_iters"]} iterations.'
         )
 
+    convergence_iteration = len(history) - 1
+    for gene_index in np.flatnonzero(decision_iteration < 0):
+        decision_iteration[gene_index] = convergence_iteration
+        decision_criteria[gene_index] = "keep"
+
     selected_genes = [gene for gene, selected in zip(common_genes, keep) if selected]
     audit_rows = []
-    final_gene_positions = {
-        int(global_i): local_i
-        for local_i, global_i in enumerate(metric_store["gene_indices"])
-    }
     for i, gene in enumerate(common_genes):
-        local_i = final_gene_positions.get(i)
-        audit_rows.append({
+        row = {
             "gene_name": gene,
             "selected": bool(keep[i]),
             "reason": reasons[i],
             "protected_marker": gene in protected,
-            "sct_envelope_low_median": (
-                float(metric_store["sct_envelope_low_median"][local_i])
-                if local_i is not None else np.nan
-            ),
-            "sct_envelope_high_median": (
-                float(metric_store["sct_envelope_high_median"][local_i])
-                if local_i is not None else np.nan
-            ),
-            "sct_envelope_high_q95": (
-                float(metric_store["sct_envelope_high_q95"][local_i])
-                if local_i is not None else np.nan
-            ),
-            "max_excess_above_sct_q95": (
-                float(metric_store["max_excess_above_q95"][local_i])
-                if local_i is not None else np.nan
-            ),
-            "n_cancers_above_sct_envelope": (
-                int(metric_store["n_cancers_above_envelope"][local_i])
-                if local_i is not None else 0
-            ),
-            "worst_cancer_above_sct_q95": (
-                metric_store["worst_cancer"][local_i]
-                if local_i is not None else ""
-            ),
-            "max_tcga_mean_tpm": (
-                float(metric_store["max_tcga_mean_tpm"][local_i])
-                if local_i is not None else np.nan
-            ),
+            "protected_rescued": gene in rescued,
+            "decision_iteration": int(decision_iteration[i]),
+            "triggered_criteria": decision_criteria[i],
+        }
+        row.update({
+            f"criterion_{name}": (
+                value[i].item() if isinstance(value[i], np.generic) else value[i]
+            )
+            for name, value in triggered.items()
         })
-    return selected_genes, pd.DataFrame(audit_rows), history, sorted(rescued)
+        for name, values in audit_evidence.items():
+            value = values[i]
+            row[name] = value.item() if isinstance(value, np.generic) else value
+        audit_rows.append(row)
+    return (
+        selected_genes,
+        pd.DataFrame(audit_rows),
+        history,
+        sorted(rescued),
+        unavailable_protected,
+    )
 
 
 def _selection_identity(
@@ -425,14 +553,24 @@ def _selection_identity(
     tcga_reference_path: Path,
     cancer_type_path: Path,
     preset: str,
+    protected_genes: list[str],
+    public_gene_set_files: dict[str, Path],
+    audit_top_n: int,
 ) -> dict[str, Any]:
     return {
         "algorithm_version": GENE_LIST_SELECTION_VERSION,
+        "audit_schema_version": GENE_LIST_AUDIT_SCHEMA_VERSION,
         "preset": preset,
         "preset_thresholds": PRESETS[preset],
         "source_sct": _file_identity(source_sct_path),
         "tcga_reference": _file_identity(tcga_reference_path),
         "cancer_type_map": _file_identity(cancer_type_path),
+        "additional_protected_genes_hash": ordered_gene_hash(sorted(protected_genes)),
+        "public_gene_set_files": {
+            name: _file_identity(path)
+            for name, path in sorted(public_gene_set_files.items())
+        },
+        "audit_top_n": int(audit_top_n),
         "normalization": "linear subset CPM 1e6 then log2(CPM+1), float32",
     }
 
@@ -449,6 +587,13 @@ def _read_matching_cache(metadata_path: Path, output_path: Path, expected: dict[
     except (OSError, json.JSONDecodeError):
         return None
     if metadata.get("identity") != expected:
+        return None
+    report_paths = metadata.get("gene_audit_report_paths", {})
+    if not isinstance(report_paths, dict) or any(
+        not Path(report_path).is_file()
+        for report_path in report_paths.values()
+        if isinstance(report_path, str)
+    ):
         return None
     genes = [
         gene.strip()
@@ -562,6 +707,9 @@ def select_and_renormalize_sct(
     cancer_type_path: str | Path,
     output_path: str | Path,
     preset: str,
+    additional_protected_genes: list[str] | None = None,
+    public_gene_set_files: dict[str, str | Path] | None = None,
+    audit_top_n: int = 50,
 ) -> tuple[Path, dict[str, Any], bool]:
     """Select genes against TCGA and save a renormalized SCT version.
 
@@ -577,11 +725,26 @@ def select_and_renormalize_sct(
         context=dataset_name,
     )
     output_path = Path(output_path)
+    additional_protected_genes = list(
+        dict.fromkeys(str(gene).strip() for gene in (additional_protected_genes or []) if str(gene).strip())
+    )
+    public_gene_set_files = {
+        str(name): Path(path)
+        for name, path in (public_gene_set_files or {}).items()
+    }
+    if isinstance(audit_top_n, bool) or not isinstance(audit_top_n, int) or audit_top_n < 1:
+        raise ValueError("audit_top_n must be a positive integer.")
     metadata_path = _metadata_path(output_path)
     gene_list_path = _gene_list_path(output_path)
     audit_path = _audit_path(output_path)
     identity = _selection_identity(
-        source_sct_path, tcga_reference_path, cancer_type_path, preset
+        source_sct_path,
+        tcga_reference_path,
+        cancer_type_path,
+        preset,
+        additional_protected_genes,
+        public_gene_set_files,
+        audit_top_n,
     )
     cached = _read_matching_cache(metadata_path, output_path, identity)
     if cached is not None and gene_list_path.is_file() and audit_path.is_file():
@@ -642,12 +805,19 @@ def select_and_renormalize_sct(
         raise ValueError(f"SCT dataset {dataset_name} contains duplicate gene symbols.")
 
     try:
-        selected_genes, audit, history, rescued_markers = _preset_selection(
+        (
+            selected_genes,
+            audit,
+            history,
+            rescued_markers,
+            unavailable_protected,
+        ) = _preset_selection(
             preset=preset,
-            gene_names=common_genes,
+            gene_names=source_genes,
             sct=source,
             tcga=tcga,
-            cancer_types=cancer_types,
+            cancer_types=cancer_labels,
+            additional_protected_genes=additional_protected_genes,
         )
         if not selected_genes:
             raise ValueError(
@@ -657,6 +827,12 @@ def select_and_renormalize_sct(
         selected = source[:, selected_positions].to_memory()
     finally:
         source.file.close()
+    audit, audit_report_paths = _write_gene_audit_reports(
+        audit=audit,
+        output_path=output_path,
+        public_gene_set_files=public_gene_set_files,
+        audit_top_n=audit_top_n,
+    )
     matrix = selected.X.toarray() if sparse.issparse(selected.X) else np.asarray(selected.X)
     matrix = matrix.astype(np.float32, copy=False)
     for start in range(0, selected.n_obs, 512):
@@ -684,6 +860,10 @@ def select_and_renormalize_sct(
         "shared_gene_count": len(common_genes),
         "convergence_history": history,
         "protected_markers_rescued": rescued_markers,
+        "unavailable_protected_genes": unavailable_protected,
+        "additional_protected_genes": additional_protected_genes,
+        "audit_schema_version": GENE_LIST_AUDIT_SCHEMA_VERSION,
+        "gene_audit_report_paths": audit_report_paths,
         "tcga_sample_count": int(len(tcga)),
         "tcga_cancer_types": sorted(cancer_types.unique().tolist()),
         "selected_gene_list_path": str(gene_list_path.resolve()),

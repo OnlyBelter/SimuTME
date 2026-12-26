@@ -60,6 +60,7 @@ from ..simulation.gene_list_selection import (
     validate_gene_selection_inputs,
     validate_gene_selection_references,
 )
+from ..simulation.gene_sets import load_named_gmt_files, read_protected_gene_list
 from ..simulation.filtering import (
     FixedGeneFilter,
     NORMALIZATION_VERSION,
@@ -101,6 +102,7 @@ from .artifacts import (
     _post_gep_rebuild_marker_path,
     _write_json_atomically,
 )
+from .dataset_manifest import cleanup_successful_staging, publish_dataset_manifest
 from .post_gep import (
     _post_gep_gene_quantile_filter as _filter_post_gep_quantiles,
     _post_gep_rebuild_artifacts as _collect_post_gep_rebuild_artifacts,
@@ -238,8 +240,20 @@ def _run_sct_simulation(
         "sorted_bulk_imputed": None,
     }
     selected_fp = None
+    current_sct_version = "original"
     if gene_list_preset is not None:
         selected_fp = selected_sct_path(generated_sct_fp, gene_list_preset)
+        protected_gene_list_value = _resolve_dataset_override(
+            params,
+            config,
+            "gene_list_selection_protected_gene_file_path",
+            getattr(config, "gene_list_selection_protected_gene_file_path", None),
+        )
+        additional_protected_genes = (
+            read_protected_gene_list(Path(protected_gene_list_value))
+            if protected_gene_list_value not in (None, "")
+            else None
+        )
         validate_gene_selection_inputs(
             sct_path=generated_sct_fp,
             tcga_reference_path=gene_selection_tcga_reference,
@@ -253,6 +267,9 @@ def _run_sct_simulation(
             cancer_type_path=config.tcga2cancer_type_file_path,
             output_path=selected_fp,
             preset=gene_list_preset,
+            additional_protected_genes=additional_protected_genes,
+            public_gene_set_files=getattr(config, "public_gene_set_files", {}),
+            audit_top_n=getattr(config, "gene_list_selection_audit_top_n", 50),
         )
         selected_version = gene_list_selection_version(gene_list_preset)
         generated_outputs[selected_version] = selected_fp
@@ -264,6 +281,7 @@ def _run_sct_simulation(
             selection_metadata["selected_gene_count"],
         )
         current_sct_output_path = selected_fp
+        current_sct_version = selected_version
 
     if params.get("apply_sorted_bulk_imputation", False):
         imputed_sct_fp = _wf()._run_sorted_bulk_imputation_for_sct_dataset(
@@ -274,6 +292,7 @@ def _run_sct_simulation(
         )
         generated_outputs["sorted_bulk_imputed"] = imputed_sct_fp
         current_sct_output_path = imputed_sct_fp
+        current_sct_version = "sorted_bulk_imputed"
         logging.info(
             "   > Recorded imputed SCT dataset for %s: %s",
             dataset_name,
@@ -291,8 +310,10 @@ def _run_sct_simulation(
                 imputed_selected_fp
             )
             current_sct_output_path = imputed_selected_fp
+            current_sct_version = selected_sct_imputed_version(gene_list_preset)
     elif selected_fp is not None:
         current_sct_output_path = selected_fp
+        current_sct_version = gene_list_selection_version(gene_list_preset)
 
     config._generated_sct_outputs[dataset_name] = generated_outputs
     _wf()._run_sample_diversity_for_sct_dataset(
@@ -300,8 +321,184 @@ def _run_sct_simulation(
         params=params,
         config=config,
         sct_dataset_file_path=current_sct_output_path,
+        sct_artifact_version=current_sct_version,
+    )
+    _publish_sct_manifest(
+        dataset_name=dataset_name,
+        params=params,
+        config=config,
+        generator=sct_generator,
+        generated_outputs=generated_outputs,
+        active_version=current_sct_version,
+        active_sct_path=current_sct_output_path,
     )
     return str(current_sct_output_path)
+
+
+def _publish_sct_manifest(
+    *,
+    dataset_name: str,
+    params: Dict[str, Any],
+    config: SimuConfig,
+    generator,
+    generated_outputs: Dict[str, Path | None],
+    active_version: str,
+    active_sct_path: str | Path,
+) -> Path:
+    result_dir = _resolve_sct_aux_output_dir(active_sct_path, dataset_name)
+    effective_n_base = _resolve_effective_sct_n_base(dataset_name, params, config)
+    n_base_identity = (
+        {
+            "values": list(effective_n_base.values),
+            "seed": effective_n_base.seed,
+        }
+        if isinstance(effective_n_base, ResolvedNBaseValues)
+        else int(effective_n_base)
+    )
+    artifacts: dict[str, Path] = {}
+    for version, path in generated_outputs.items():
+        if path is not None and Path(path).is_file():
+            artifacts[f"sct:{version}"] = Path(path)
+    if not artifacts:
+        raise ValueError(f'SCT dataset "{dataset_name}" has no finalized H5AD artifacts.')
+    for role, value in (
+        ("cell_fractions", getattr(generator, "generated_cell_fraction_fp", None)),
+        ("sampled_sct_cell_mapping", getattr(generator, "sampled_sc_cell_id_file_path", None)),
+    ):
+        if value is not None and Path(value).is_file():
+            artifacts[role] = Path(value)
+    original_sct_path = Path(generated_outputs.get("original", active_sct_path))
+    seed_metadata_path = original_sct_path.with_suffix(".sampling-seed.json")
+    if seed_metadata_path.is_file():
+        artifacts["sampling_seed_metadata"] = seed_metadata_path
+    csv_output = getattr(generator, "generated_bulk_gep_csv_fp", None)
+    if csv_output is not None:
+        csv_output = Path(csv_output)
+        assignment_path = csv_output.with_name(
+            f"{csv_output.stem}_n_base_assignment.csv"
+        )
+        if assignment_path.is_file():
+            artifacts["n_base_assignment"] = assignment_path
+            assignment_metadata_path = assignment_path.with_suffix(".json")
+            if assignment_metadata_path.is_file():
+                artifacts["n_base_assignment_metadata"] = assignment_metadata_path
+
+    selection_metadata = None
+    selected_path = generated_outputs.get(
+        next((key for key in generated_outputs if key.startswith("gene_list_")), "")
+    )
+    if selected_path is not None:
+        metadata_path = Path(selected_path).with_name(
+            f"{Path(selected_path).stem}.metadata.json"
+        )
+        genes_path = Path(selected_path).with_name(f"{Path(selected_path).stem}.genes.txt")
+        audit_path = Path(selected_path).with_name(f"{Path(selected_path).stem}.audit.csv")
+        for role, path in (
+            ("selected_gene_list", genes_path),
+            ("gene_selection_audit", audit_path),
+            ("gene_selection_metadata", metadata_path),
+        ):
+            if path.is_file():
+                artifacts[role] = path
+        if metadata_path.is_file():
+            selection_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if isinstance(selection_metadata, dict):
+            for report_name, report_path in selection_metadata.get(
+                "gene_audit_report_paths", {}
+            ).items():
+                if Path(report_path).is_file():
+                    artifacts[f"gene_audit:{report_name}"] = Path(report_path)
+
+    diversity_dir = result_dir / "sample_diversity"
+    for role, filename in (
+        ("sample_diversity_distances", "per_cell_type_distance.csv"),
+        ("sample_diversity_summary", "per_cell_type_summary.csv"),
+        ("sample_diversity_config", "config_used.yaml"),
+        ("sample_diversity_centroids", "per_cell_type_mGEP_log.csv"),
+    ):
+        path = diversity_dir / filename
+        if path.is_file():
+            artifacts[role] = path
+    public_diversity_dir = diversity_dir / "public_gene_sets"
+    if public_diversity_dir.is_dir():
+        for catalog_dir in sorted(path for path in public_diversity_dir.iterdir() if path.is_dir()):
+            for role_suffix, filename in (
+                ("distance", "per_cell_type_distance.csv"),
+                ("summary", "per_cell_type_summary.csv"),
+                ("config", "config_used.yaml"),
+                ("genes", "gene_list.csv"),
+            ):
+                path = catalog_dir / filename
+                if path.is_file():
+                    artifacts[
+                        f"sample_diversity_gene_set:{catalog_dir.name}:{role_suffix}"
+                    ] = path
+
+    keep_intermediates = _resolve_dataset_override(
+        params,
+        config,
+        "keep_intermediates",
+        getattr(config, "keep_intermediates", False),
+    )
+    if not isinstance(keep_intermediates, bool):
+        raise ValueError(f'"keep_intermediates" must be a boolean for "{dataset_name}".')
+    source_path_value = getattr(
+        generator,
+        "merged_sc_fp",
+        getattr(config, "merged_sc_dataset_file_path", None),
+    )
+    source_identity = None
+    if source_path_value is not None and Path(source_path_value).is_file():
+        source_path = Path(source_path_value).resolve()
+        source_stat = source_path.stat()
+        source_identity = {
+            "path": str(source_path),
+            "size_bytes": int(source_stat.st_size),
+            "mtime_ns": int(source_stat.st_mtime_ns),
+        }
+    configuration_identity_hash = identity_hash({
+        "dataset_name": dataset_name,
+        "dataset_type": "SCT",
+        "dataset_parameters": params,
+        "global_settings": {
+            "sc_dataset_ids": getattr(config, "sc_dataset_ids", None),
+            "cell_type2subtypes": getattr(config, "cell_type2subtypes", None),
+            "output_types": getattr(config, "output_types", None),
+            "total_rna_coefficient": getattr(config, "total_rna_coefficient", None),
+            "n_base": n_base_identity,
+            "n_base_seed": getattr(config, "n_base_seed", None),
+            "sct_sampling_seed": getattr(config, "sct_sampling_seed", None),
+            "stratify_by_dataset": getattr(generator, "stratify_by_dataset", None),
+        },
+        "source_identity": source_identity,
+        "gene_selection_identity": (
+            selection_metadata.get("identity")
+            if isinstance(selection_metadata, dict) else None
+        ),
+    })
+    manifest_path = publish_dataset_manifest(
+        result_dir=result_dir,
+        output_root=config.simu_bulk_dir,
+        dataset_name=dataset_name,
+        dataset_type="SCT",
+        artifacts=artifacts,
+        metadata={
+            "configuration_identity_hash": configuration_identity_hash,
+            "active_sct_version": active_version,
+            "active_sct_path": str(Path(active_sct_path).resolve()),
+            "gene_list_selection": selection_metadata,
+            "normalization": "row-wise 1e6 CPM; log2(CPM+1)",
+            "expression_space": "log2(CPM+1)",
+            "n_base_values": n_base_identity,
+            "sampling_method": params.get("sampling_method_gep"),
+        },
+    )
+    cleanup_successful_staging(
+        manifest_path=manifest_path,
+        staging_paths=[generator.generated_bulk_gep_staging_fp],
+        keep_intermediates=keep_intermediates,
+    )
+    return manifest_path
 
 
 def _run_sample_diversity_for_sct_dataset(
@@ -309,6 +506,7 @@ def _run_sample_diversity_for_sct_dataset(
     params: Dict[str, Any],
     config: SimuConfig,
     sct_dataset_file_path: str | Path,
+    sct_artifact_version: str = "original",
 ) -> None:
     run_analysis = params.get("run_sample_diversity_analysis", config.run_sample_diversity_analysis)
     if not run_analysis:
@@ -371,7 +569,51 @@ def _run_sample_diversity_for_sct_dataset(
         merged_sc_dataset_file_path=merged_sc_dataset_file_path,
         distance_metric=distance_metric,
         min_samples_per_cell_type=min_samples,
+        gene_set_name=f"primary_{gene_mode}",
+        sct_artifact_version=sct_artifact_version,
     )
+    public_gene_set_files = getattr(config, "public_gene_set_files", {})
+    if public_gene_set_files:
+        import anndata as ad
+
+        named_gene_sets = load_named_gmt_files(public_gene_set_files)
+        sct_reader = ad.read_h5ad(sct_dataset_file_path, backed="r")
+        try:
+            sct_genes = sct_reader.var_names.astype(str).tolist()
+        finally:
+            sct_reader.file.close()
+        sample_diversity_dir = dataset_result_dir / "sample_diversity"
+        for catalog_name, pathways in named_gene_sets.items():
+            requested_genes = {
+                gene for pathway_genes in pathways.values() for gene in pathway_genes
+            }
+            selected_genes = [gene for gene in sct_genes if gene in requested_genes]
+            if not selected_genes:
+                raise ValueError(
+                    f'Public gene set "{catalog_name}" has no overlap with SCT genes '
+                    f'for dataset "{dataset_name}".'
+                )
+            catalog_dir = sample_diversity_dir / "public_gene_sets" / catalog_name
+            catalog_dir.mkdir(parents=True, exist_ok=True)
+            gene_list_path = catalog_dir / "gene_list.csv"
+            temporary_gene_list = gene_list_path.with_name(gene_list_path.name + ".tmp")
+            pd.DataFrame({"gene_name": selected_genes}).to_csv(
+                temporary_gene_list, index=False
+            )
+            temporary_gene_list.replace(gene_list_path)
+            _wf().run_sct_sample_diversity_analysis(
+                sct_dataset_file_path=sct_dataset_file_path,
+                dataset_name=dataset_name,
+                output_dir=catalog_dir,
+                gene_mode="provided_gene_list",
+                n_top_genes=n_top_genes,
+                gene_list_path=gene_list_path,
+                merged_sc_dataset_file_path=None,
+                distance_metric=distance_metric,
+                min_samples_per_cell_type=min_samples,
+                gene_set_name=catalog_name,
+                sct_artifact_version=sct_artifact_version,
+            )
 
 
 def _run_sorted_bulk_imputation_for_sct_dataset(

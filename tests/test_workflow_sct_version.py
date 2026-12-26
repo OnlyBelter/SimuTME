@@ -1,5 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
+import importlib
 
 import pytest
 import yaml
@@ -133,6 +134,84 @@ def test_simu_config_from_yaml_defaults_shared_filtering_params(tmp_path: Path):
     assert config.pca_n_components == 0.9
     assert config.mixed_sct_auto_eager_max_gb == 6.5
     assert config.n_base_seed == 42
+
+
+def test_simu_config_loads_shared_gene_set_and_qc_options(tmp_path: Path):
+    gmt = tmp_path / "kegg.gmt"
+    gmt.write_text("PATHWAY\tdesc\tGENE1\tGENE2\n", encoding="utf-8")
+    protected = tmp_path / "protected.txt"
+    protected.write_text("GENE1\nGENE2\n", encoding="utf-8")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump({
+            "paths": {
+                "simu_bulk_dir": str(tmp_path / "output"),
+                "tcga2cancer_type_file_path": str(tmp_path / "tcga_id.csv"),
+                "tcga_merged_tpm_file_path": str(tmp_path / "merged_tpm.csv"),
+                "high_corr_gene_file_path": None,
+                "merged_sc_dataset_file_path": str(tmp_path / "merged_sc.h5ad"),
+                "gene_list_selection_protected_gene_file_path": str(protected),
+                "public_gene_set_files": {"kegg_legacy": str(gmt)},
+            },
+            "constants": {
+                "sc_dataset_ids": ["ds1"],
+                "cell_type2subtypes": {"B Cells": ["B Cells"]},
+                "total_rna_coefficient": {"B Cells": 1.0},
+                "n_base": 30,
+                "output_types": ["B Cells"],
+            },
+            "parameters": {
+                "gep_filtering_quantile": [0.0, 0.95],
+                "keep_intermediates": True,
+                "gene_list_selection_audit_top_n": 12,
+                "mixed_qc_warning_thresholds": {
+                    "balanced_pca_auc_max": 0.8,
+                    "gene_mean_pearson_min": 0.7,
+                },
+            },
+            "datasets": {},
+        }),
+        encoding="utf-8",
+    )
+
+    config = SimuConfig.from_yaml(str(config_path))
+
+    assert config.public_gene_set_files == {"kegg_legacy": gmt}
+    assert config.gene_list_selection_protected_gene_file_path == protected
+    assert config.keep_intermediates is True
+    assert config.gene_list_selection_audit_top_n == 12
+    assert config.mixed_qc_warning_thresholds["balanced_pca_auc_max"] == 0.8
+
+
+def test_simu_config_rejects_unknown_or_invalid_mixed_qc_thresholds(tmp_path: Path):
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump({
+            "paths": {
+                "simu_bulk_dir": str(tmp_path / "output"),
+                "tcga2cancer_type_file_path": str(tmp_path / "tcga_id.csv"),
+                "tcga_merged_tpm_file_path": str(tmp_path / "merged_tpm.csv"),
+                "high_corr_gene_file_path": None,
+                "merged_sc_dataset_file_path": str(tmp_path / "merged_sc.h5ad"),
+            },
+            "constants": {
+                "sc_dataset_ids": ["ds1"],
+                "cell_type2subtypes": {"B Cells": ["B Cells"]},
+                "total_rna_coefficient": {"B Cells": 1.0},
+                "n_base": 30,
+                "output_types": ["B Cells"],
+            },
+            "parameters": {
+                "gep_filtering_quantile": [0.0, 0.95],
+                "mixed_qc_warning_thresholds": {"mystery": 0.5},
+            },
+            "datasets": {},
+        }),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="unsupported metrics"):
+        SimuConfig.from_yaml(str(config_path))
 
 
 @pytest.mark.parametrize(
@@ -884,6 +963,11 @@ def test_run_bulk_simulation_mixed_uses_random_sampling_and_prefers_dataset_tota
     monkeypatch.setattr("simutme.workflow._save_cancer_cell_fraction_distribution", lambda **kwargs: None)
     monkeypatch.setattr("simutme.workflow._run_gene_filtering_postprocess", lambda **kwargs: {})
     monkeypatch.setattr("simutme.workflow._build_mixed_dataset_summary", lambda **kwargs: None)
+    monkeypatch.setattr(
+        importlib.import_module("simutme.workflow.workflow_mixed"),
+        "_publish_mixed_qc_and_manifest",
+        lambda **kwargs: ({}, tmp_path / "dataset_manifest.json"),
+    )
 
     run_bulk_simulation(
         dataset_name="Mixed_Test",

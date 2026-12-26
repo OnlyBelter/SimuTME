@@ -56,6 +56,23 @@ GEP-filtered segment sampling uses it for maximum caps only when no explicit
   is supplied. Other sampling modes leave the shared path unused. A dataset
   can override it with its own `pred_cell_prop_file_path`.
 
+### Shared gene-audit inputs
+
+These optional paths support SCT gene-list auditing and sample-diversity
+analysis.
+
+- `gene_list_selection_protected_gene_file_path`
+  Optional newline-delimited gene list or single-column CSV. SimuTME adds these
+  genes to its default protected marker list and retains them when they occur
+  in both the SCT and TCGA reference. Requested genes absent from that shared
+  universe are listed in selection metadata. An SCT dataset can override this
+  path.
+- `public_gene_set_files`
+  Mapping from a unique name to a local GMT file. SimuTME uses the same named
+  gene sets for removed-gene pathway reports and optional SCT sample-diversity
+  analyses. Each file must contain valid GMT records and overlap the SCT gene
+  universe.
+
 ### Optional sorted-bulk-guided SCT imputation paths
 
 - `sorted_bulk_expr_file_path`
@@ -136,6 +153,44 @@ These parameters affect shared simulation behavior across workflows.
 - `gene_list_type`
   Legacy global gene-filtering mode. It maps to `gene_filtering_type`
   and defaults to `high_corr_gene`.
+
+### Gene audit, Mixed QC, and artifact lifecycle
+
+These optional parameters control audit report size, advisory Mixed QC, and
+successful-run staging cleanup.
+
+- `gene_list_selection_audit_top_n`
+  Maximum number of removed genes in each expression-ranked and named-GMT
+  pathway-ranked audit table. It defaults to `50` and must be positive.
+- `mixed_qc_warning_thresholds`
+  Optional mapping of metric thresholds that adds per-metric warnings to the
+  Mixed QC report. Biological warnings are advisory and don't block training
+  or artifact completion. Supported keys are:
+  `gene_mean_pearson_min`, `gene_mean_mae_max`,
+  `fraction_abs_delta_gt_1_max`, `balanced_pca_auc_max`,
+  `cancer_cells_below_0p01_max`, `cancer_cells_below_0p05_max`, and
+  `cancer_cells_below_0p10_max`.
+- `keep_intermediates`
+  Defaults to `false`. After a successful manifest publication and validation,
+  SimuTME removes only recognized generation staging HDF5 files and parallel
+  candidate checkpoints. Set this to `true` to retain them. A dataset can
+  override the global value.
+
+For example:
+
+```yaml
+paths:
+  gene_list_selection_protected_gene_file_path: "./genes/protected.txt"
+  public_gene_set_files:
+    kegg_legacy: "./genes/c2.cp.kegg_legacy.v2026.1.Hs.gmt"
+
+parameters:
+  gene_list_selection_audit_top_n: 50
+  mixed_qc_warning_thresholds:
+    gene_mean_pearson_min: 0.9
+    cancer_cells_below_0p05_max: 0.1
+  keep_intermediates: false
+```
 
 ### Statistics-only Mixed simulations
 
@@ -522,6 +577,7 @@ Each entry under `datasets:` defines one simulation task.
 - `zero_ratio_threshold`
 - `cell_type_col`
 - `cell_subtype_col`
+- `keep_intermediates`
 
 `filtering` is no longer a Mixed workflow field. Mixed datasets now use
 `gep_filtering` and `gene_filtering` explicitly.
@@ -532,6 +588,7 @@ Each entry under `datasets:` defines one simulation task.
 - `max_cells_per_cell_type`
 - `apply_sorted_bulk_imputation`
 - `neighbor_sampling_scheme`
+- `gene_list_selection_protected_gene_file_path` (optional dataset override)
 - `run_sample_diversity_analysis`
 - `stratify_by_dataset`
 - `cancer_cell_dataset_ids`
@@ -586,6 +643,7 @@ For SCT datasets:
 - `pred_cell_prop_file_path` as an optional dataset-level override of
   `paths.pred_cell_prop_file_path`
 - `dirichlet_sampling_seed` (only when `sampling_method_prop: "dirichlet"`)
+- `mixed_qc_warning_thresholds`
 
 For Mixed datasets:
 
@@ -704,6 +762,8 @@ Typical outputs:
   - `per_cell_type_summary.csv`
   - `per_cell_type_mGEP_log.csv`
   - cell-type boxplots and distance-distribution figures
+- `dataset_manifest.json` describing the completed SCT dataset and its
+  available SCT versions
 
 If sorted-bulk-guided post-imputation is enabled:
 
@@ -748,6 +808,18 @@ Optional post-processing outputs:
 - PCA score tables
 - PCA figures
 - dataset-level summary JSON
+- `mixed_qc_report.json` with advisory expression, separability, filtering,
+  and cell-fraction metrics
+- `mixed_qc_gene_metrics.csv` with aggregate and per-cancer-type gene means
+- `dataset_manifest.json` describing the final bulk artifacts and upstream
+  SCT reference
+
+The workflow publishes the manifest only after required artifacts and
+structural integrity checks pass. Biological QC warnings do not block
+completion. By default, successful runs remove only generation staging files
+and parallel candidate checkpoints after manifest publication. Failed runs
+retain intermediates; set `keep_intermediates: true` globally or per dataset to
+retain them after success as well.
 
 For targets with gene or GEP filtering enabled, the primary CSV and `.h5ad`
 contain exactly the fixed list G in normalized `log2(TPM + 1)` space.

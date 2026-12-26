@@ -549,6 +549,7 @@ class SimuConfig:
 
     # Filtering parameters
     gep_filtering_quantile: Tuple[float, float]
+    public_gene_set_files: Dict[str, Path] = field(default_factory=dict)
     n_base_seed: int = 42
     sct_sampling_seed: int | None = None
     mixed_serial_seed: int | None = None
@@ -607,6 +608,10 @@ class SimuConfig:
     sample_diversity_gene_mode: Literal["all", "hvg", "provided_gene_list"] = "all"
     sample_diversity_n_top_genes: int = 2000
     sample_diversity_gene_list_path: Path | None = None
+    gene_list_selection_protected_gene_file_path: Path | None = None
+    gene_list_selection_audit_top_n: int = 50
+    mixed_qc_warning_thresholds: Dict[str, float] = field(default_factory=dict)
+    keep_intermediates: bool = False
     sample_diversity_distance_metric: Literal["cosine", "l2"] = "cosine"
     sample_diversity_min_samples_per_cell_type: int = 5
     stratify_by_dataset: Literal["none", "balanced_quota"] = "none"
@@ -694,12 +699,82 @@ class SimuConfig:
             "sorted_bulk_annot_file_path",
             "sorted_bulk_cell_type_mapping_file_path",
             "sample_diversity_gene_list_path",
+            "gene_list_selection_protected_gene_file_path",
         )
         for name in required_path_fields:
             setattr(self, name, Path(getattr(self, name)))
         for name in optional_path_fields:
             value = getattr(self, name)
             setattr(self, name, Path(value) if value not in (None, "") else None)
+        if not isinstance(self.public_gene_set_files, dict):
+            raise ValueError('"paths.public_gene_set_files" must be a name-to-GMT-path mapping.')
+        normalized_gene_set_files = {}
+        for name, value in self.public_gene_set_files.items():
+            clean_name = str(name).strip()
+            if (
+                not clean_name
+                or clean_name in {".", ".."}
+                or Path(clean_name).name != clean_name
+                or "\\" in clean_name
+                or value in (None, "")
+            ):
+                raise ValueError(
+                    "Public gene-set names must be nonempty safe directory names, "
+                    "and GMT paths must be nonempty."
+                )
+            if clean_name in normalized_gene_set_files:
+                raise ValueError(f'Duplicate public gene-set name after trimming: "{clean_name}".')
+            path = Path(value)
+            if not path.is_file():
+                raise FileNotFoundError(
+                    f'Public gene-set GMT file for "{clean_name}" does not exist: {path}'
+                )
+            normalized_gene_set_files[clean_name] = path
+        self.public_gene_set_files = normalized_gene_set_files
+        if self.gene_list_selection_protected_gene_file_path is not None:
+            path = self.gene_list_selection_protected_gene_file_path
+            if not path.is_file():
+                raise FileNotFoundError(f"Protected gene list does not exist: {path}")
+        if (
+            isinstance(self.gene_list_selection_audit_top_n, bool)
+            or not isinstance(self.gene_list_selection_audit_top_n, int)
+            or self.gene_list_selection_audit_top_n < 1
+        ):
+            raise ValueError('"gene_list_selection_audit_top_n" must be a positive integer.')
+        if not isinstance(self.keep_intermediates, bool):
+            raise ValueError('"parameters.keep_intermediates" must be a boolean.')
+        if not isinstance(self.mixed_qc_warning_thresholds, dict):
+            raise ValueError('"parameters.mixed_qc_warning_thresholds" must be a mapping.')
+        qc_threshold_bounds = {
+            "gene_mean_pearson_min": (-1.0, 1.0),
+            "gene_mean_mae_max": (0.0, float("inf")),
+            "fraction_abs_delta_gt_1_max": (0.0, 1.0),
+            "balanced_pca_auc_max": (0.5, 1.0),
+            "cancer_cells_below_0p01_max": (0.0, 1.0),
+            "cancer_cells_below_0p05_max": (0.0, 1.0),
+            "cancer_cells_below_0p10_max": (0.0, 1.0),
+        }
+        unknown_qc_thresholds = set(self.mixed_qc_warning_thresholds) - set(
+            qc_threshold_bounds
+        )
+        if unknown_qc_thresholds:
+            raise ValueError(
+                '"parameters.mixed_qc_warning_thresholds" contains unsupported '
+                f"metrics: {sorted(unknown_qc_thresholds)}."
+            )
+        for name, value in self.mixed_qc_warning_thresholds.items():
+            lower, upper = qc_threshold_bounds[name]
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not np.isfinite(value)
+                or value < lower
+                or value > upper
+            ):
+                raise ValueError(
+                    f'"parameters.mixed_qc_warning_thresholds.{name}" must be '
+                    f"finite and within [{lower}, {upper}]."
+                )
 
         if self.gep_pca_n_components in (None, ""):
             self.gep_pca_n_components = self.pca_n_components

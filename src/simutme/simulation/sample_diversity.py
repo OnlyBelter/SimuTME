@@ -11,6 +11,8 @@ import pandas as pd
 import seaborn as sns
 import yaml
 
+from .gene_sets import ordered_gene_hash
+
 logger = logging.getLogger(__name__)
 
 
@@ -182,10 +184,18 @@ def _save_config_used(
     min_samples_per_cell_type: int,
     merged_sc_dataset_file_path: Path | None = None,
     reference_gene_variance_table_path: Path | None = None,
+    gene_set_name: str = "primary",
+    sct_artifact_version: str = "original",
+    gene_set_hash: str | None = None,
+    selected_gene_count: int | None = None,
 ) -> None:
     config_used = {
         "dataset_name": dataset_name,
         "sct_dataset_file_path": str(sct_dataset_file_path),
+        "sct_artifact_version": sct_artifact_version,
+        "gene_set_name": gene_set_name,
+        "gene_set_hash": gene_set_hash,
+        "selected_gene_count": selected_gene_count,
         "sample_diversity_gene_mode": gene_mode,
         "sample_diversity_n_top_genes": int(n_top_genes),
         "sample_diversity_gene_list_path": None if gene_list_path is None else str(gene_list_path),
@@ -253,6 +263,18 @@ def _validate_multi_dataset_distance_df(distance_df: pd.DataFrame, file_path: Pa
     distance_df["cell_type"] = distance_df["cell_type"].astype(str)
     distance_df["sample_id"] = distance_df["sample_id"].astype(str)
     distance_df["distance_metric"] = distance_df["distance_metric"].astype(str)
+    if "gene_set_hash" not in distance_df.columns:
+        distance_df = distance_df.copy()
+        distance_df["gene_set_hash"] = "legacy_unknown"
+    if "gene_set_name" not in distance_df.columns:
+        distance_df = distance_df.copy()
+        distance_df["gene_set_name"] = "legacy_unknown"
+    if "sct_artifact_version" not in distance_df.columns:
+        distance_df = distance_df.copy()
+        distance_df["sct_artifact_version"] = "legacy_unknown"
+    distance_df["gene_set_hash"] = distance_df["gene_set_hash"].astype(str)
+    distance_df["gene_set_name"] = distance_df["gene_set_name"].astype(str)
+    distance_df["sct_artifact_version"] = distance_df["sct_artifact_version"].astype(str)
     return distance_df
 
 
@@ -360,6 +382,7 @@ def compare_sct_sample_diversity_across_datasets(
     merged_frames: list[pd.DataFrame] = []
     input_paths: list[str] = []
     shared_distance_metric: str | None = None
+    shared_gene_set_hash: str | None = None
 
     for distance_csv_path in distance_csv_paths:
         current_path = Path(distance_csv_path)
@@ -378,6 +401,24 @@ def compare_sct_sample_diversity_across_datasets(
                 "All multi-dataset sample-diversity inputs must use the same distance metric. "
                 f"Got {shared_distance_metric!r} and {current_metric!r}."
             )
+        current_gene_hashes = current_df["gene_set_hash"].dropna().astype(str).unique().tolist()
+        if len(current_gene_hashes) != 1:
+            raise ValueError(
+                f"Expected exactly one gene-space hash in {current_path}, got: {current_gene_hashes}"
+            )
+        current_gene_hash = current_gene_hashes[0]
+        if current_gene_hash in {"", "legacy_unknown"}:
+            raise ValueError(
+                "Cannot compare sample-diversity inputs without a recorded ordered "
+                f"gene-space hash: {current_path}. Regenerate the diversity analysis."
+            )
+        if shared_gene_set_hash is None:
+            shared_gene_set_hash = current_gene_hash
+        elif current_gene_hash != shared_gene_set_hash:
+            raise ValueError(
+                "All multi-dataset sample-diversity inputs must use the same ordered gene-space hash. "
+                f"Got {shared_gene_set_hash!r} and {current_gene_hash!r}."
+            )
 
         if dataset_name_map:
             current_df = current_df.copy()
@@ -394,6 +435,9 @@ def compare_sct_sample_diversity_across_datasets(
         .agg(
             n_samples=("sample_id", "size"),
             n_genes=("n_genes", "median"),
+            gene_set_name=("gene_set_name", "first"),
+            gene_set_hash=("gene_set_hash", "first"),
+            sct_artifact_version=("sct_artifact_version", "first"),
             median_distance=("distance", "median"),
             mean_distance=("distance", "mean"),
             q75_distance=("distance", lambda x: float(np.percentile(x, 75))),
@@ -412,6 +456,9 @@ def compare_sct_sample_diversity_across_datasets(
             "cell_type",
             "n_samples",
             "n_genes",
+            "gene_set_name",
+            "gene_set_hash",
+            "sct_artifact_version",
             "median_distance",
             "mean_distance",
             "iqr_distance",
@@ -433,6 +480,11 @@ def compare_sct_sample_diversity_across_datasets(
         "input_distance_csv_paths": input_paths,
         "resolved_dataset_labels": sorted(merged_distance_df["dataset_id"].astype(str).unique().tolist()),
         "distance_metric": shared_distance_metric,
+        "gene_set_hash": shared_gene_set_hash,
+        "gene_set_names": sorted(merged_distance_df["gene_set_name"].astype(str).unique().tolist()),
+        "sct_artifact_versions": sorted(
+            merged_distance_df["sct_artifact_version"].astype(str).unique().tolist()
+        ),
         "y_max": y_max,
         "output_dir": str(output_dir),
     }
@@ -467,6 +519,8 @@ def run_sct_sample_diversity_analysis(
     merged_sc_dataset_file_path: str | Path | None = None,
     distance_metric: str = "cosine",
     min_samples_per_cell_type: int = 5,
+    gene_set_name: str = "primary",
+    sct_artifact_version: str = "original",
 ) -> Path:
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -508,6 +562,8 @@ def run_sct_sample_diversity_analysis(
         }
         cell_type_labels = _infer_cell_type_labels(adata.obs)
         cell_type_array = cell_type_labels.to_numpy()
+        selected_gene_hashes: set[str] = set()
+        selected_gene_counts: set[int] = set()
         n_vars_total = int(adata.n_vars)
         read_chunk_rows = max(1, (64 * 1024 * 1024) // max(1, n_vars_total * 4))
 
@@ -557,6 +613,9 @@ def run_sct_sample_diversity_analysis(
                     dataset_name,
                 )
                 continue
+            gene_hash = ordered_gene_hash(selected_genes)
+            selected_gene_hashes.add(gene_hash)
+            selected_gene_counts.add(len(selected_genes))
 
             col_indices = np.fromiter(
                 (var_name_to_col[gene] for gene in selected_genes),
@@ -588,6 +647,9 @@ def run_sct_sample_diversity_analysis(
                         "distance": distances.astype(float),
                         "distance_metric": distance_metric,
                         "n_genes": int(len(selected_genes)),
+                        "gene_set_name": gene_set_name,
+                        "gene_set_hash": gene_hash,
+                        "sct_artifact_version": sct_artifact_version,
                     }
                 )
             )
@@ -597,6 +659,9 @@ def run_sct_sample_diversity_analysis(
                     "cell_type": str(cell_type),
                     "n_samples": n_samples_ct,
                     "n_genes": int(len(selected_genes)),
+                    "gene_set_name": gene_set_name,
+                    "gene_set_hash": gene_hash,
+                    "sct_artifact_version": sct_artifact_version,
                     "median_distance": float(np.median(distances)),
                     "mean_distance": float(np.mean(distances)),
                     "iqr_distance": float(np.percentile(distances, 75) - np.percentile(distances, 25)),
@@ -612,6 +677,11 @@ def run_sct_sample_diversity_analysis(
         raise ValueError(
             f"No cell types in SCT dataset {dataset_name} met the minimum sample requirement "
             f"for sample diversity analysis."
+        )
+    if len(selected_gene_hashes) != 1 or len(selected_gene_counts) != 1:
+        raise ValueError(
+            "Sample-diversity cell types used different gene spaces; "
+            "one output directory must represent one ordered gene set."
         )
 
     distance_df = pd.concat(distance_frames, axis=0, ignore_index=True)
@@ -634,6 +704,10 @@ def run_sct_sample_diversity_analysis(
         min_samples_per_cell_type=min_samples_per_cell_type,
         merged_sc_dataset_file_path=merged_sc_path,
         reference_gene_variance_table_path=reference_gene_variance_table_path,
+        gene_set_name=gene_set_name,
+        sct_artifact_version=sct_artifact_version,
+        gene_set_hash=next(iter(selected_gene_hashes)),
+        selected_gene_count=next(iter(selected_gene_counts)),
     )
     _plot_distance_boxplot(distance_df=distance_df, figure_dir=figure_dir, distance_metric=distance_metric)
     _plot_per_cell_type_distributions(distance_df=distance_df, figure_dir=figure_dir)

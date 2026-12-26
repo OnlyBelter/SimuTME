@@ -844,7 +844,8 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
             config.mixed_candidate_workers
             and not getattr(self, "_cached_refilter_identity_reuse", False)
         ):
-            self._validate_parallel_checkpoint()
+            if not self._completed_mixed_manifest_is_valid():
+                self._validate_parallel_checkpoint()
 
         if self.filtering_space is not None and not filtering_prepared:
             if self.filtering_space.uses_subgroup_reference:
@@ -1123,6 +1124,34 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
 
     def _validate_parallel_checkpoint(self):
         validate_parallel_checkpoint(self)
+
+    def _completed_mixed_manifest_is_valid(self) -> bool:
+        if self.filtering_space is None or not self.generated_bulk_gep_fp.is_file():
+            return False
+        from ..workflow.dataset_manifest import validate_completed_manifest
+
+        result_dir = Path(self.filtering_space.result_dir)
+        required_roles = {
+            "mixed_bulk_primary": self.generated_bulk_gep_fp,
+            "cell_fractions": self.generated_cell_fraction_fp,
+            "mixed_summary": result_dir / "mixed_dataset_summary.json",
+            "mixed_qc_report": result_dir / "mixed_qc_report.json",
+            "mixed_qc_gene_metrics": result_dir / "mixed_qc_gene_metrics.csv",
+            "filtering_metadata": result_dir / "filtering_metadata.json",
+        }
+        if self.sampled_sc_cell_id_file_path.is_file():
+            required_roles["sampled_sct_cell_mapping"] = self.sampled_sc_cell_id_file_path
+        filtered_path = self.filtering_space.additional_artifacts
+        if filtered_path:
+            for artifact in filtered_path:
+                if Path(artifact).is_file():
+                    required_roles["mixed_bulk_post_gep_filtered"] = Path(artifact)
+                    break
+        return validate_completed_manifest(
+            result_dir / "dataset_manifest.json",
+            output_root=self.simu_bulk_dir,
+            required_roles=required_roles,
+        )
 
     def _save_parallel_checkpoint(self):
         save_parallel_checkpoint(self)

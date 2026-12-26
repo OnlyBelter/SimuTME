@@ -6,6 +6,8 @@ paths:
   high_corr_gene_file_path: null  # Optional shared fallback high-correlation gene list for Mixed filtering; set to null for a clean first run
   gep_filtering_reference_file: "path/to/merged_tpm.csv"  # Optional GEP-filtering reference; defaults to tcga_merged_tpm_file_path
   gene_filtering_reference_file: "path/to/merged_tpm.csv"  # Optional gene-selection reference when GEP filtering is disabled; defaults to tcga_merged_tpm_file_path
+  gene_list_selection_protected_gene_file_path: null  # Optional newline-delimited or single-column CSV gene symbols always retained when present in SCT and TCGA
+  public_gene_set_files: {}  # Optional shared name-to-GMT path mapping used by gene audit and SCT sample-diversity comparisons
   pred_cell_prop_file_path: "./datasets/predicted_cell_proportion_by_DeSide/Table_S3.csv"  # Optional shared prediction source for Dirichlet alpha or segment caps with GEP filtering
   merged_sc_dataset_file_path: "path/to/merged_sc_dataset.h5ad"
 
@@ -124,6 +126,9 @@ parameters:
   sample_diversity_gene_list_path: null  # Optional: path to a gene list file when sample_diversity_gene_mode is "provided_gene_list"
   sample_diversity_distance_metric: "cosine"  # Optional: "cosine" or "l2"
   sample_diversity_min_samples_per_cell_type: 5  # Optional: skip cell types with fewer samples than this threshold
+  gene_list_selection_audit_top_n: 50  # Number of removed genes in the high-expression and per-GMT pathway-coverage audit tables
+  mixed_qc_warning_thresholds: {}  # Optional advisory thresholds; QC remains non-blocking in v1
+  keep_intermediates: false  # Retain successful-run .staging.h5 and generation checkpoint files
   stratify_by_dataset: "none"   # Optional: "none" (default) or "balanced_quota". "balanced_quota" keeps all eligible cells and applies per-sample dataset weights w_d = min(n_d, max(smallest_dataset_size, n_base)) (using max(n_base_values) when n_base_values is configured) independently for every target type/subtype in output_types (including B-cell, Fibroblast, and CD8-T subtypes), preventing large datasets from dominating while drawing randomly from all cells on every sample. Can also be overridden per-SCT dataset below.
   mixed_sct_loading_mode: "auto"  # Optional Mixed-only SCT loading mode: "auto" prefers eager loading for smaller SCT references and lazy backed loading for larger ones; use "eager" for maximum speed when RAM is sufficient, or "lazy" to minimize memory usage.
   mixed_sct_auto_eager_max_gb: 4.0  # Optional threshold used only when mixed_sct_loading_mode is "auto"; eager loading is selected when the estimated dense float32 SCT matrix size is <= this value in GiB.

@@ -4,6 +4,21 @@ This page records notable documentation, workflow, and implementation changes in
 `SimuTME`. Use it to track recent updates and to find the files and behaviors
 that changed on a given date.
 
+## December 26, 2026
+
+### Mixed QC, gene audit, and artifact lifecycle
+
+- Added advisory Mixed QC reports with balanced and per-cancer gene-mean
+  alignment, held-out 2D-PCA AUC, explicit filtering denominators, and
+  cell-fraction distribution summaries.
+- Extended SCT gene-selection audits with decision iteration and evidence,
+  optional custom protected genes, and per-GMT diagnostic reports.
+- Added shared named GMT inputs for gene-audit reports and SCT sample-diversity
+  analyses. Diversity outputs now identify their ordered gene space.
+- Added versioned SCT and Mixed `dataset_manifest.json` files and cleanup of
+  successful-run generation staging files, with an opt-in retention setting.
+- Kept biological QC advisory and VAEDecon manifest consumption out of scope.
+
 ## December 25, 2026
 
 ### v0.7.0 — TCGA-aligned SCT gene-list selection

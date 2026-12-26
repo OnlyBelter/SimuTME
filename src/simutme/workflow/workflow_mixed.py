@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from joblib import dump, load
 from dataclasses import dataclass, field
-from typing import List, Dict, Tuple, Any, Literal, Optional
+from typing import List, Dict, Tuple, Any, Literal, Optional, Mapping
 from threadpoolctl import threadpool_limits
 
 from ..config import DEFAULT_OUTPUT_MARKER_GENE_LIST
@@ -31,6 +31,7 @@ from ..utility import (
 from ..simulation import BulkGEPGenerator, SingleCellTypeGEPGenerator, GEPGenerationConfig
 from ..simulation.all_cell_neighbors import validate_cell_cap
 from ..simulation.gene_list_selection import resolve_gene_list_selection
+from ..simulation.mixed_qc import build_mixed_qc_report
 from ..simulation.comparison_pca import (
     RANDOMIZED_PCA_OVERSAMPLES,
     RANDOMIZED_PCA_POWER_ITERATIONS,
@@ -93,6 +94,11 @@ from .artifacts import (
     _post_gep_rebuild_marker_path,
     _write_json_atomically,
 )
+from .dataset_manifest import (
+    cleanup_successful_staging,
+    publish_dataset_manifest,
+    validate_completed_manifest,
+)
 from .post_gep import (
     _post_gep_gene_quantile_filter as _filter_post_gep_quantiles,
     _post_gep_rebuild_artifacts as _collect_post_gep_rebuild_artifacts,
@@ -137,6 +143,469 @@ from .workflow_config import (
     _resolve_parallel_candidate_settings,
     _register_cached_mixed_outputs,
 )
+
+
+def _mixed_qc_reference_path(
+    gep_params,
+    gene_params,
+    filtering_space=None,
+) -> tuple[Path, str]:
+    if filtering_space is not None:
+        reference_type = (
+            gep_params.ref_exp_type if gep_params.enabled else "TPM"
+        ) or "TPM"
+        return Path(filtering_space.reference_file), str(reference_type)
+    if gep_params.enabled:
+        return Path(gep_params.reference_file), str(gep_params.ref_exp_type or "TPM")
+    return Path(gene_params.reference_file), "TPM"
+
+
+def _mixed_qc_file_identity(path: str | Path) -> dict[str, Any]:
+    path = Path(path).resolve()
+    stat = path.stat()
+    return {
+        "path": str(path),
+        "size_bytes": int(stat.st_size),
+        "mtime_ns": int(stat.st_mtime_ns),
+    }
+
+
+def _load_mixed_qc_reference(
+    *,
+    filtering_space,
+    gep_params,
+    gene_params,
+    config,
+    final_genes: list[str],
+) -> tuple[pd.DataFrame, pd.Series, list[str] | None]:
+    if filtering_space is not None:
+        reference_linear = filtering_space.output_reference_linear
+        reference_index = reference_linear.index.astype(str).str.strip()
+        reference_linear = reference_linear.copy()
+        reference_linear.index = reference_index
+    else:
+        reference_file, reference_type = _mixed_qc_reference_path(
+            gep_params,
+            gene_params,
+        )
+        reference_file = Path(reference_file)
+        if reference_file.suffix.lower() == ".csv":
+            header = pd.read_csv(reference_file, nrows=0)
+            if header.empty and len(header.columns) == 0:
+                raise ValueError(f"Mixed QC reference has no columns: {reference_file}")
+            index_column = header.columns[0]
+            reference_columns = set(map(str, header.columns[1:]))
+            present_genes = [gene for gene in final_genes if gene in reference_columns]
+            use_columns = [index_column, *present_genes]
+            reference_linear = pd.read_csv(
+                reference_file,
+                usecols=use_columns,
+                index_col=0,
+                dtype={gene: np.float32 for gene in present_genes},
+            )
+        else:
+            reference_linear = _wf().ReadExp(
+                str(reference_file),
+                exp_type=reference_type or "TPM",
+            ).exp
+        if reference_type == "log_space":
+            values = reference_linear.to_numpy(dtype=np.float64)
+            if not np.isfinite(values).all() or (values < 0).any():
+                raise ValueError("Mixed QC reference contains invalid log expression.")
+            reference_linear = pd.DataFrame(
+                np.expm1(values * np.log(2)),
+                index=reference_linear.index,
+                columns=reference_linear.columns,
+            )
+        reference_index = reference_linear.index.astype(str).str.strip()
+        reference_linear = reference_linear.copy()
+        reference_linear.index = reference_index
+
+    mapping = pd.read_csv(config.tcga2cancer_type_file_path, index_col=0)
+    mapping.index = mapping.index.astype(str).str.strip()
+    if not mapping.index.is_unique:
+        raise ValueError("Mixed QC cancer-type map contains duplicate sample IDs.")
+    if "cancer_type" not in mapping.columns:
+        raise ValueError(
+            'Mixed QC cancer-type map must contain a "cancer_type" column.'
+        )
+    labels = mapping["cancer_type"].reindex(reference_index)
+    selected_cancers = (
+        list(gep_params.filtering_ref_types)
+        if gep_params.enabled and gep_params.filtering_ref_types else None
+    )
+    if labels.isna().any():
+        if selected_cancers:
+            missing = int(labels.isna().sum())
+            raise ValueError(
+                f"Mixed QC reference is missing cancer-type labels for {missing} samples "
+                "in the configured cancer subset."
+            )
+        labels = labels.fillna("UNMAPPED")
+    reference_linear = reference_linear.copy()
+    reference_linear.index = reference_index
+    return reference_linear, labels.astype(str), selected_cancers
+
+
+def _update_mixed_summary_with_qc(summary_path: Path, qc_report: dict[str, Any]) -> None:
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary["mixed_qc_report_file"] = qc_report["report_path"]
+    summary["mixed_qc_gene_metrics_file"] = qc_report["gene_metrics_path"]
+    summary["mixed_qc_status"] = qc_report["status"]
+    summary["mixed_qc_metrics"] = qc_report["metrics"]
+    _write_json_atomically(summary_path, summary)
+
+
+def _mixed_manifest_artifacts(
+    *,
+    generated_bulk_gep_fp: Path,
+    generated_cell_fraction_fp: Path,
+    sampled_sct_cell_id_file: Path | None,
+    result_dir: Path,
+    summary_path: Path,
+    qc_report: dict[str, Any],
+    postprocess_outputs: dict[str, Any] | None = None,
+) -> dict[str, Path]:
+    artifacts = {
+        "mixed_bulk_primary": generated_bulk_gep_fp,
+        "cell_fractions": generated_cell_fraction_fp,
+        "mixed_summary": summary_path,
+        "mixed_qc_report": Path(qc_report["report_path"]),
+        "mixed_qc_gene_metrics": Path(qc_report["gene_metrics_path"]),
+    }
+    if sampled_sct_cell_id_file is not None and sampled_sct_cell_id_file.is_file():
+        artifacts["sampled_sct_cell_mapping"] = sampled_sct_cell_id_file
+    seed_metadata_path = generated_bulk_gep_fp.with_suffix(".sampling-seed.json")
+    if seed_metadata_path.is_file():
+        artifacts["sampling_seed_metadata"] = seed_metadata_path
+    outputs = postprocess_outputs or {}
+    for key, role in (
+        ("filtered_bulk_gep_file", "mixed_bulk_post_gep_filtered"),
+        ("gene_list_file", "selected_gene_list"),
+        ("fixed_gene_list_file", "fixed_gene_list"),
+        ("full_gene_corr_with_cell_fraction_file", "gene_cell_fraction_correlations"),
+    ):
+        value = outputs.get(key)
+        if value not in (None, "") and Path(value).is_file():
+            artifacts[role] = Path(value)
+    filtering_metadata = result_dir / "filtering_metadata.json"
+    if filtering_metadata.is_file():
+        artifacts["filtering_metadata"] = filtering_metadata
+    return artifacts
+
+
+def _mixed_completion_identity(
+    *,
+    dataset_name: str,
+    params: Dict[str, Any],
+    bulk_generator,
+    filtering_space,
+    warning_thresholds: Mapping[str, float],
+    reference_identity: Mapping[str, Any],
+    cancer_type_map_identity: Mapping[str, Any],
+    selected_cancers: list[str] | None,
+    ordered_gene_hash: str,
+    qc_schema_version: str,
+) -> str:
+    sct_reference = params.get("sct_reference", {})
+    filtering_identity = (
+        filtering_space.identity if filtering_space is not None else {}
+    )
+    sct_path = Path(bulk_generator.sct_dataset_file_path)
+    sct_stat = sct_path.stat()
+    return identity_hash({
+        "dataset_name": dataset_name,
+        "dataset_type": "Mixed",
+        "source_sct_dataset_name": sct_reference.get("dataset_name"),
+        "source_sct_version": sct_reference.get("version", "original"),
+        "source_sct_path": str(sct_path.resolve()),
+        "source_sct_size_bytes": int(sct_stat.st_size),
+        "source_sct_mtime_ns": int(sct_stat.st_mtime_ns),
+        "dataset_parameters": params,
+        "filtering_identity": filtering_identity,
+        "qc_schema_version": qc_schema_version,
+        "qc_warning_thresholds": dict(warning_thresholds),
+        "reference_identity": dict(reference_identity),
+        "cancer_type_map_identity": dict(cancer_type_map_identity),
+        "selected_cancers": selected_cancers,
+        "final_gene_hash": ordered_gene_hash,
+    })
+
+
+def _mixed_manifest_required_roles(
+    *,
+    summary: Dict[str, Any],
+    generated_bulk_gep_fp: Path,
+    generated_cell_fraction_fp: Path,
+    sampled_sct_cell_id_file: Path | None,
+    mixed_result_dir: Path,
+) -> dict[str, Path]:
+    required = {
+        "mixed_bulk_primary": generated_bulk_gep_fp,
+        "cell_fractions": generated_cell_fraction_fp,
+        "mixed_summary": mixed_result_dir / "mixed_dataset_summary.json",
+        "mixed_qc_report": mixed_result_dir / "mixed_qc_report.json",
+        "mixed_qc_gene_metrics": mixed_result_dir / "mixed_qc_gene_metrics.csv",
+    }
+    if sampled_sct_cell_id_file is not None and sampled_sct_cell_id_file.is_file():
+        required["sampled_sct_cell_mapping"] = sampled_sct_cell_id_file
+    optional_summary_roles = {
+        "filtered_bulk_gep_file": "mixed_bulk_post_gep_filtered",
+        "gene_list_file": "selected_gene_list",
+        "fixed_gene_list_file": "fixed_gene_list",
+        "full_gene_corr_with_cell_fraction_file": "gene_cell_fraction_correlations",
+    }
+    for summary_key, role in optional_summary_roles.items():
+        value = summary.get(summary_key)
+        if value not in (None, "") and Path(value).is_file():
+            required[role] = Path(value)
+    filtering_metadata = mixed_result_dir / "filtering_metadata.json"
+    if filtering_metadata.is_file():
+        required["filtering_metadata"] = filtering_metadata
+    return required
+
+
+def _cached_mixed_manifest_is_valid(
+    *,
+    manifest_path: Path,
+    report_path: Path,
+    required_roles: Mapping[str, Path],
+    output_root: Path,
+    dataset_name: str,
+    params: Dict[str, Any],
+    config: SimuConfig,
+    gep_params: ResolvedGEPFilteringParams,
+    gene_params: ResolvedGeneFilteringParams,
+    bulk_generator,
+    filtering_space,
+) -> bool:
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    warning_thresholds = params.get(
+        "mixed_qc_warning_thresholds",
+        getattr(config, "mixed_qc_warning_thresholds", {}),
+    )
+    reference_file, _ = _mixed_qc_reference_path(
+        gep_params,
+        gene_params,
+        filtering_space,
+    )
+    reference_identity = _mixed_qc_file_identity(reference_file)
+    cancer_type_map_identity = _mixed_qc_file_identity(
+        config.tcga2cancer_type_file_path
+    )
+    selected_cancers = (
+        list(gep_params.filtering_ref_types)
+        if gep_params.enabled and gep_params.filtering_ref_types else None
+    )
+    expected_identity = _mixed_completion_identity(
+        dataset_name=dataset_name,
+        params=params,
+        bulk_generator=bulk_generator,
+        filtering_space=filtering_space,
+        warning_thresholds=warning_thresholds,
+        reference_identity=reference_identity,
+        cancer_type_map_identity=cancer_type_map_identity,
+        selected_cancers=selected_cancers,
+        ordered_gene_hash=report.get("ordered_gene_hash", ""),
+        qc_schema_version=report.get("schema_version", ""),
+    )
+    return (
+        manifest.get("metadata", {}).get("completion_identity_hash") == expected_identity
+        and validate_completed_manifest(
+            manifest_path,
+            output_root=output_root,
+            required_roles=required_roles,
+        )
+    )
+
+
+def _publish_mixed_qc_and_manifest(
+    *,
+    dataset_name: str,
+    params: Dict[str, Any],
+    config: SimuConfig,
+    gep_params: ResolvedGEPFilteringParams,
+    gene_params: ResolvedGeneFilteringParams,
+    filtering_space,
+    bulk_generator,
+    generated_bulk_gep_fp: Path,
+    generated_cell_fraction_fp: Path,
+    mixed_result_dir: Path,
+    summary_path: Path,
+    postprocess_outputs: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], Path]:
+    import anndata as ad
+
+    outputs = postprocess_outputs or {}
+    final_bulk_path = Path(
+        outputs.get("filtered_bulk_gep_file") or generated_bulk_gep_fp
+    )
+    final_h5ad = ad.read_h5ad(final_bulk_path, backed="r")
+    try:
+        final_genes = final_h5ad.var_names.astype(str).tolist()
+    finally:
+        final_h5ad.file.close()
+    reference_linear, reference_types, selected_cancers = _load_mixed_qc_reference(
+        filtering_space=filtering_space,
+        gep_params=gep_params,
+        gene_params=gene_params,
+        config=config,
+        final_genes=final_genes,
+    )
+    reference_file, _ = _mixed_qc_reference_path(
+        gep_params,
+        gene_params,
+        filtering_space,
+    )
+    reference_identity = _mixed_qc_file_identity(reference_file)
+    cancer_type_map_identity = _mixed_qc_file_identity(
+        config.tcga2cancer_type_file_path
+    )
+    warning_thresholds = params.get(
+        "mixed_qc_warning_thresholds",
+        getattr(config, "mixed_qc_warning_thresholds", {}),
+    )
+    if not isinstance(warning_thresholds, dict):
+        raise ValueError(
+            f'Mixed dataset "{dataset_name}" mixed_qc_warning_thresholds must be a mapping.'
+        )
+    filtering_stats = (
+        filtering_space.stats() if filtering_space is not None else {}
+    )
+    gep_input_by_cancer = getattr(
+        bulk_generator, "gep_filtering_input_n_samples_by_cancer_type", None
+    )
+    gep_kept_by_cancer = getattr(
+        bulk_generator, "gep_filtering_kept_n_samples_by_cancer_type", None
+    )
+    gep_by_cancer_type = (
+        {
+            cancer: {
+                "input_count": count,
+                "kept_count": gep_kept_by_cancer.get(cancer),
+            }
+            for cancer, count in gep_input_by_cancer.items()
+        }
+        if isinstance(gep_input_by_cancer, dict)
+        and isinstance(gep_kept_by_cancer, dict)
+        else None
+    )
+    candidate_filtering_stages = {
+        "gep_filtering": {
+            "input_count": getattr(
+                bulk_generator, "gep_filtering_input_n_samples", None
+            ),
+            "kept_count": getattr(
+                bulk_generator, "gep_filtering_kept_n_samples", None
+            ),
+            "by_cancer_type": gep_by_cancer_type,
+        },
+        "gene_range": {
+            "input_count": filtering_stats.get("gene_range_input_n_samples"),
+            "kept_count": filtering_stats.get("gene_range_kept_n_samples"),
+        },
+        "pc_distance": {
+            "input_count": filtering_stats.get("pc_distance_input_n_samples"),
+            "kept_count": filtering_stats.get("pc_distance_kept_n_samples"),
+        },
+    }
+    candidate_filtering_stages = {
+        name: counts
+        for name, counts in candidate_filtering_stages.items()
+        if (
+            counts["input_count"] not in (None, 0)
+            or counts["kept_count"] not in (None, 0)
+            or counts.get("by_cancer_type")
+        )
+    }
+    qc_report = build_mixed_qc_report(
+        dataset_name=dataset_name,
+        bulk_h5ad_path=final_bulk_path,
+        cell_fraction_path=generated_cell_fraction_fp,
+        reference_linear=reference_linear,
+        reference_cancer_types=reference_types,
+        selected_cancers=selected_cancers,
+        result_dir=mixed_result_dir,
+        candidate_input_count=getattr(
+            bulk_generator, "gep_filtering_input_n_samples", None
+        ),
+        candidate_accepted_count=getattr(
+            bulk_generator, "gep_filtering_kept_n_samples", None
+        ),
+        candidate_exported_count=None,
+        candidate_filtering_stages=candidate_filtering_stages,
+        warning_thresholds=warning_thresholds,
+        reference_identity=reference_identity,
+        cancer_type_map_identity=cancer_type_map_identity,
+    )
+    _update_mixed_summary_with_qc(summary_path, qc_report)
+    sct_reference = params.get("sct_reference", {})
+    completion_identity = _mixed_completion_identity(
+        dataset_name=dataset_name,
+        params=params,
+        bulk_generator=bulk_generator,
+        filtering_space=filtering_space,
+        warning_thresholds=warning_thresholds,
+        reference_identity=reference_identity,
+        cancer_type_map_identity=cancer_type_map_identity,
+        selected_cancers=selected_cancers,
+        ordered_gene_hash=qc_report["ordered_gene_hash"],
+        qc_schema_version=qc_report["schema_version"],
+    )
+    artifacts = _mixed_manifest_artifacts(
+        generated_bulk_gep_fp=generated_bulk_gep_fp,
+        generated_cell_fraction_fp=generated_cell_fraction_fp,
+        sampled_sct_cell_id_file=Path(
+            bulk_generator.sampled_sc_cell_id_file_path
+        ),
+        result_dir=mixed_result_dir,
+        summary_path=summary_path,
+        qc_report=qc_report,
+        postprocess_outputs=outputs,
+    )
+    manifest_path = publish_dataset_manifest(
+        result_dir=mixed_result_dir,
+        output_root=config.simu_bulk_dir,
+        dataset_name=dataset_name,
+        dataset_type="Mixed",
+        artifacts=artifacts,
+        metadata={
+            "completion_identity_hash": completion_identity,
+            "source_sct_dataset_name": sct_reference.get("dataset_name"),
+            "source_sct_version": sct_reference.get("version", "original"),
+            "source_sct_path": str(Path(bulk_generator.sct_dataset_file_path).resolve()),
+            "normalization": NORMALIZATION_VERSION,
+            "expression_space": "log2(CPM+1)",
+            "fixed_gene_list_hash": getattr(filtering_space, "gene_hash", None),
+            "reference_identity": reference_identity,
+            "cancer_type_map_identity": cancer_type_map_identity,
+            "qc_status": qc_report["status"],
+            "qc_schema_version": qc_report["schema_version"],
+        },
+    )
+    keep_intermediates = _resolve_dataset_override(
+        params,
+        config,
+        "keep_intermediates",
+        getattr(config, "keep_intermediates", False),
+    )
+    if not isinstance(keep_intermediates, bool):
+        raise ValueError(f'"keep_intermediates" must be a boolean for "{dataset_name}".')
+    checkpoint_paths = (
+        [mixed_result_dir / "parallel_candidate_checkpoint.json"]
+        if getattr(bulk_generator, "parallel_worker_count", 0) else []
+    )
+    cleanup_successful_staging(
+        manifest_path=manifest_path,
+        staging_paths=[bulk_generator.generated_bulk_gep_staging_fp],
+        keep_intermediates=keep_intermediates,
+        checkpoint_paths=checkpoint_paths,
+    )
+    return qc_report, manifest_path
 
 
 def _run_cached_post_gep_refilter(
@@ -704,9 +1173,70 @@ def _run_mixed_simulation(
                 mixed_result_dir,
                 cached_summary,
             )
+            summary_path = mixed_result_dir / "mixed_dataset_summary.json"
+            manifest_path = mixed_result_dir / "dataset_manifest.json"
+            report_path = mixed_result_dir / "mixed_qc_report.json"
+            sampled_map = Path(bulk_generator.sampled_sc_cell_id_file_path)
+            required_roles = _mixed_manifest_required_roles(
+                summary=cached_summary,
+                generated_bulk_gep_fp=generated_bulk_gep_fp,
+                generated_cell_fraction_fp=bulk_generator.generated_cell_fraction_fp,
+                sampled_sct_cell_id_file=sampled_map,
+                mixed_result_dir=mixed_result_dir,
+            )
+            if _cached_mixed_manifest_is_valid(
+                manifest_path=manifest_path,
+                report_path=report_path,
+                required_roles=required_roles,
+                output_root=config.simu_bulk_dir,
+                dataset_name=dataset_name,
+                params=params,
+                config=config,
+                gep_params=resolved_gep_filtering,
+                gene_params=resolved_gene_filtering,
+                bulk_generator=bulk_generator,
+                filtering_space=filtering_space,
+            ):
+                keep_intermediates = _resolve_dataset_override(
+                    params,
+                    config,
+                    "keep_intermediates",
+                    getattr(config, "keep_intermediates", False),
+                )
+                if not isinstance(keep_intermediates, bool):
+                    raise ValueError(
+                        f'"keep_intermediates" must be a boolean for "{dataset_name}".'
+                    )
+                cleanup_successful_staging(
+                    manifest_path=manifest_path,
+                    staging_paths=[bulk_generator.generated_bulk_gep_staging_fp],
+                    keep_intermediates=keep_intermediates,
+                    checkpoint_paths=[mixed_result_dir / "parallel_candidate_checkpoint.json"],
+                )
+                logging.info(
+                    "   > Completed Mixed dataset manifest is valid for %s; "
+                    "skipping QC and post-processing.",
+                    dataset_name,
+                )
+                return str(generated_bulk_gep_fp)
+            cached_postprocess_outputs = dict(cached_summary)
+            _publish_mixed_qc_and_manifest(
+                dataset_name=dataset_name,
+                params=params,
+                config=config,
+                gep_params=resolved_gep_filtering,
+                gene_params=resolved_gene_filtering,
+                filtering_space=filtering_space,
+                bulk_generator=bulk_generator,
+                generated_bulk_gep_fp=generated_bulk_gep_fp,
+                generated_cell_fraction_fp=bulk_generator.generated_cell_fraction_fp,
+                mixed_result_dir=mixed_result_dir,
+                summary_path=summary_path,
+                postprocess_outputs=cached_postprocess_outputs,
+            )
             logging.info(
                 "   > Completed Mixed dataset cache is valid for %s; "
-                "skipping post-processing.",
+                "refreshed QC and dataset manifest.",
                 dataset_name,
             )
             return str(generated_bulk_gep_fp)
@@ -805,7 +1335,7 @@ def _run_mixed_simulation(
     postprocess_outputs.update(distance_plot_paths)
     if full_gene_corr_file is not None:
         postprocess_outputs["full_gene_corr_with_cell_fraction_file"] = str(full_gene_corr_file)
-    _wf()._build_mixed_dataset_summary(
+    summary_path = _wf()._build_mixed_dataset_summary(
         dataset_name=dataset_name,
         generated_bulk_gep_fp=generated_bulk_gep_fp,
         generated_cell_fraction_fp=bulk_generator.generated_cell_fraction_fp,
@@ -868,6 +1398,20 @@ def _run_mixed_simulation(
     )
     if rebuild_marker is not None:
         rebuild_marker.unlink()
+    _publish_mixed_qc_and_manifest(
+        dataset_name=dataset_name,
+        params=params,
+        config=config,
+        gep_params=resolved_gep_filtering,
+        gene_params=resolved_gene_filtering,
+        filtering_space=filtering_space,
+        bulk_generator=bulk_generator,
+        generated_bulk_gep_fp=generated_bulk_gep_fp,
+        generated_cell_fraction_fp=bulk_generator.generated_cell_fraction_fp,
+        mixed_result_dir=mixed_result_dir,
+        summary_path=summary_path,
+        postprocess_outputs=postprocess_outputs,
+    )
 
     return str(generated_bulk_gep_fp)
 

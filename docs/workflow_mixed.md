@@ -9,6 +9,57 @@ single-cell-derived references.
 Each generated mixed sample is stored in `log2(TPM+1)` format together with its
 ground-truth cell fractions.
 
+## Mixed QC and artifact lifecycle
+
+For each completed Mixed dataset, SimuTME compares the final downstream H5AD
+with the resolved TCGA reference over the exact ordered genes in that H5AD.
+Both matrices are renormalized to 1,000,000 CPM over those genes and compared
+in `log2(CPM + 1)` space. When the reference includes multiple cancer types,
+the aggregate reference gives each type equal weight; the report also includes
+gene-mean alignment against each cancer type separately.
+
+The workflow writes `mixed_qc_report.json` and
+`mixed_qc_gene_metrics.csv` in the dataset result directory. The report
+includes:
+
+- Gene-mean Pearson correlation, MAE, and the fraction of genes whose absolute
+  mean difference exceeds one log2 unit, for the balanced aggregate and each
+  reference cancer type.
+- Balanced 2D-PCA separability AUC from held-out folds, with the seed and
+  simulated/reference sample counts.
+- Candidate acceptance counts and rates for each available filtering stage.
+  Every rate names its input-count denominator, and available GEP acceptance
+  counts are also broken down by cancer type. The exported sample count is
+  reported separately after caps or truncation.
+- Per-cell-type fraction counts, means, spread, and quantiles, plus the
+  Cancer Cells quantiles and shares below 1%, 5%, and 10%.
+- Input identities, the ordered gene hash, reference cancer types, and
+  structural integrity checks.
+
+QC status is advisory: biological thresholds can add `warn` entries, but
+they don't prevent dataset completion or training handoff. Structural
+integrity failures, including misaligned sample IDs or invalid proportions,
+stop completion and preserve staging files. Configure optional thresholds with
+`parameters.mixed_qc_warning_thresholds`; a Mixed dataset can override the
+mapping. Supported keys are `gene_mean_pearson_min`,
+`gene_mean_mae_max`, `fraction_abs_delta_gt_1_max`,
+`balanced_pca_auc_max`, `cancer_cells_below_0p01_max`,
+`cancer_cells_below_0p05_max`, and `cancer_cells_below_0p10_max`.
+
+After QC and all declared artifacts validate, SimuTME atomically publishes
+`dataset_manifest.json`. It describes semantic artifact roles, ordered gene
+and sample identities, the upstream SCT dataset/version/path, and QC status.
+The manifest is a SimuTME handoff record; VAEDecon continues to use explicit
+paths in this release.
+
+Successful runs remove only recognized generation `.staging.h5` files and
+parallel candidate checkpoints by default. Set
+`parameters.keep_intermediates: true` or the Mixed dataset field
+`keep_intermediates: true` to retain them after success. Any generation,
+post-processing, QC, or manifest error leaves staging files in place. A
+completed parallel dataset can be reused from its final artifacts and valid
+manifest without its generation staging file or checkpoint.
+
 ## High-Level Steps
 
 1. Load the YAML configuration and dataset-specific parameters.
@@ -29,6 +80,8 @@ ground-truth cell fractions.
 9. Save output expression on G as `log2(TPM + 1)` with matching cell-fraction
    rows.
 10. Save summaries, fraction distributions, and optional comparison PCA.
+11. Validate final artifacts, write advisory QC and a dataset manifest, then
+    clean successful-run staging files unless configured to retain them.
 
 The independent unfiltered correlation source retains its full gene universe
 and existing generation behavior.
@@ -404,6 +457,9 @@ Dataset-local diagnostic outputs under:
 - `<cell_type>_fraction_distribution.png` when `sampling_method_prop: "dirichlet"` or GEP filtering is enabled
 - `<cell_type>_fraction_distribution.pdf` when `sampling_method_prop: "dirichlet"` or GEP filtering is enabled
 - `dirichlet_alpha_estimated_from_pred_cell_props.csv` when `sampling_method_prop: "dirichlet"` and `pred_cell_prop_file_path` is provided
+- `mixed_qc_report.json`
+- `mixed_qc_gene_metrics.csv`
+- `dataset_manifest.json`
 
 The plots use the fraction table of accepted samples after GEP filtering.
 Gene filtering or PCA visualization alone does not enable all-cell-type plots.
