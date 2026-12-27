@@ -1,7 +1,10 @@
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+import pytest
 
+from simutme.simulation.simu_helper import append_to_csv
 from simutme.simulation.sampling import (
     generate_cell_fraction,
     restrict_cell_type2subtype_to_output_types,
@@ -23,6 +26,41 @@ def test_mixed_fraction_mapping_uses_parent_label_when_requested():
 
     assert mapping["DC"] == ["DC"]
     assert cell_fractions.columns.tolist() == ["Non-plasma B cells", "Plasma B cells", "DC"]
+
+
+@pytest.mark.parametrize(
+    "sampling_method",
+    ["segment", "seg_random", "random", "dirichlet", "sparse"],
+)
+def test_generated_fraction_rows_sum_to_one_after_csv_roundtrip(
+    tmp_path: Path,
+    sampling_method: str,
+):
+    cell_types = [f"Cell {index}" for index in range(16)]
+    cell_type2subtype = {cell_type: [cell_type] for cell_type in cell_types}
+    fractions = generate_cell_fraction(
+        sampling_method=sampling_method,
+        n_cell_frac=128,
+        cell_type2subtype=cell_type2subtype,
+        rng=np.random.default_rng(42),
+    )
+
+    np.testing.assert_allclose(
+        fractions.sum(axis=1).to_numpy(),
+        1.0,
+        rtol=0.0,
+        atol=1e-12,
+    )
+
+    fraction_path = tmp_path / f"{sampling_method}_fractions.csv"
+    append_to_csv(fractions, fraction_path, index_label="sample_id")
+    saved_fractions = pd.read_csv(fraction_path, index_col=0)
+    np.testing.assert_allclose(
+        saved_fractions.sum(axis=1).to_numpy(),
+        1.0,
+        rtol=0.0,
+        atol=1e-4,
+    )
 
 
 def test_save_cancer_cell_fraction_distribution_writes_outputs(tmp_path: Path):

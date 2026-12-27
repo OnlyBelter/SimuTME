@@ -431,7 +431,6 @@ def segment_sampling(n_samples: int,
 
     index = [f"{sample_prefix}_{i + 1}" for i in range(n_samples)]
     df = pd.DataFrame(result, index=index, columns=cell_types)
-    df = df.round(4)
     df.attrs["segment_sampling_stats"] = {
         "requested": n_samples,
         "attempted": attempts,
@@ -482,7 +481,7 @@ def seg_random_sampling(n_samples: int,
 
     index = [f"{sample_prefix}_{i + 1}" for i in range(n_samples)]
     df = pd.DataFrame(fracs, index=index, columns=cell_types)
-    return df.round(4)
+    return df
 
 
 def uni_random_sampling(n_samples: int,
@@ -514,7 +513,7 @@ def uni_random_sampling(n_samples: int,
 
     index = [f"{sample_prefix}_{i + 1}" for i in range(n_samples)]
     df = pd.DataFrame(fracs, index=index, columns=cell_types)
-    return df.round(4)
+    return df
 
 
 def dirichlet_sampling(n_samples: int,
@@ -567,7 +566,7 @@ def dirichlet_sampling(n_samples: int,
     index = [f"{sample_prefix}_{i + 1}" for i in range(n_samples)]
     df = pd.DataFrame(fracs, index=index, columns=cell_types)
 
-    return df.round(4)
+    return df
 
 
 def sparse_random_sampling(n_samples: int,
@@ -611,7 +610,7 @@ def sparse_random_sampling(n_samples: int,
 
     index = [f"{sample_prefix}_{i + 1}" for i in range(n_samples)]
     df = pd.DataFrame(fracs, index=index, columns=cell_types)
-    return df.round(4)
+    return df
 
 
 def generate_cell_fraction(sampling_method: Union[str, List[str]],
