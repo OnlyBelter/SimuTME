@@ -82,6 +82,10 @@ constants:
 # --- Global Simulation Parameters ---
 parameters:
   gene_quantile_range: [0.005, 0.5, 0.995]
+  # Lower and upper quantiles of reference-profile distances used by GEP filtering.
+  # Simulated profiles outside this distance interval are rejected; 0.0 disables
+  # practical lower-tail trimming, while 0.95 sets the upper-distance cutoff.
+  # This is distinct from gep_gene_quantile_range, which filters per-gene expression.
   gep_filtering_quantile: [0.0, 0.95]
   pca_n_components: 0.9
   gene_list_type: "high_corr_gene"  # Legacy fallback name; correlation-first mode is the default
