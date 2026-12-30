@@ -88,7 +88,7 @@ parameters:
   # This is distinct from gep_gene_quantile_range, which filters per-gene expression.
   gep_filtering_quantile: [0.0, 0.95]
   pca_n_components: 0.9
-  gene_list_type: "high_corr_gene"  # Legacy fallback name; correlation-first mode is the default
+  gene_list_type: "high_corr_gene"  # Legacy fallback; high_corr_gene is correlation-only, while high_corr_gene_and_quantile_range adds post-GEP quantile filtering
   gep_filtering_enabled_default: false  # Optional global default for Mixed GEP-level filtering when a dataset does not set `gep_filtering`
   gep_filtering_ref_exp_type: "TPM"  # Optional reference expression type for GEP-level filtering
   gep_filtering_method: "median_gep"  # Supported: "median_gep", "mean_gep", "mgep", "linear_mmd"
@@ -103,7 +103,7 @@ parameters:
   n_subgroup: null  # Optional per-cancer-type PCA median_gep sample cap per batch; null uses the full reference
   gene_filtering_enabled_default: false  # Optional global default for Mixed gene-level filtering when a dataset does not set `gene_filtering`
   always_keep_core_marker_genes: true  # Preserve core and immune-state markers in Mixed output when gene_filtering is enabled
-  gene_filtering_type: "high_corr_gene"  # Select genes before target generation; no expression-range gene selection
+  gene_filtering_type: "high_corr_gene"  # Correlation-only pre-generation selection; use high_corr_gene_and_quantile_range to add post-GEP quantile filtering
   calculate_gene_cell_prop_correlation: false  # Optional switch for saving a full, unfiltered Mixed gene/cell-fraction correlation matrix
   gene_filtering_correlation_reference_dataset: null  # Required earlier unfiltered segment source when gene filtering has no supplied gene list
   gene_filtering_corr_threshold: 0.3  # Optional minimum gene/cell-fraction correlation threshold
@@ -163,7 +163,7 @@ datasets:
     zero_ratio_threshold: 0.97  # Threshold for zero ratio filtering, only for "SCT" datasets and cells with higher zero ratio will be removed
     cell_type_col: "cell_type"  # Column name for cell types in single-cell dataset
     cell_subtype_col: "cell_subtype"  # Column name for cell subtypes in single-cell dataset
-    max_cells_per_cell_type: "all"  # All eligible cells remain anchors/neighbors; exact queries run only for sampled anchors. Positive integers retain capped precomputation. "all" requires single_anchor without patient constraints.
+    max_cells_per_cell_type: "all"  # All eligible cells remain anchors/neighbors; multi-threaded exact queries (squared Euclidean ranking with cross-n_base cache reuse) run only for sampled anchors. Positive integers retain capped precomputation. "all" requires single_anchor without patient constraints.
   Mixed_N100_segment:  # Dataset name
     dataset_type: "Mixed"  # Type of dataset: "SCT" or "Mixed"
     # simu_mode: "simulation_for_stat"  # Requires PCA-space median_gep and n_subgroup.
@@ -213,7 +213,7 @@ datasets:
     cell_prop_prior: null
     gep_filtering_method: "mean_gep"  # Example Mixed override for GEP-level filtering
     gep_filtering_quantile: [0.0, 0.98]  # Example Mixed override for GEP-level distance thresholds
-    gene_filtering_type: "high_corr_gene"  # Example Mixed override for post-generation filtering
+    gene_filtering_type: "high_corr_gene"  # Example Mixed override for correlation-only pre-generation selection
     plot_pca_for_comparison: false  # Example Mixed override that skips PCA artifacts but still writes the filtered `.h5ad`
     zero_ratio_threshold: 0.97  # Threshold for zero ratio filtering, only for "SCT" datasets and cells with higher zero ratio will be removed
     cell_type_col: "cell_type"  # Column name for cell types in single-cell dataset

@@ -190,3 +190,50 @@ def test_workflow_rejects_invalid_all_mode_before_loading(tmp_path, value, schem
             "dataset_type": "SCT", "sampling_method_gep": "n_neighbors",
             "max_cells_per_cell_type": value, "neighbor_sampling_scheme": scheme,
         }, config)
+
+
+def test_parallel_blocks_match_serial_sparse():
+    rng = np.random.default_rng(7)
+    dense = rng.normal(size=(1200, 16)).astype(np.float32)
+    dense[rng.random(dense.shape) < 0.7] = 0.0
+    values = csr_matrix(dense)
+    obs = pd.DataFrame({"ct": ["A"] * 1200}, index=[f"r{i}" for i in range(1200)])
+    anchors = np.arange(0, 600, 2).tolist()
+    serial = AllCellNeighborSampler(
+        values, obs, "ct", "sub", working_memory_bytes=1200 * 32 * 64, n_workers=1
+    )
+    parallel = AllCellNeighborSampler(
+        values, obs, "ct", "sub", working_memory_bytes=1200 * 32 * 64, n_workers=4
+    )
+    expected = serial.neighbors(("ct", "A"), anchors, 15)
+    actual = parallel.neighbors(("ct", "A"), anchors, 15)
+    np.testing.assert_array_equal(actual, expected)
+    assert parallel.stats["queries"] == len(anchors)
+
+
+def test_cross_n_base_cache_reuse_and_coalesced_sample(monkeypatch):
+    rng = np.random.default_rng(13)
+    values = rng.normal(size=(80, 6)).astype(np.float32)
+    obs = pd.DataFrame({"ct": ["A"] * 80}, index=[f"r{i}" for i in range(80)])
+    sampler = AllCellNeighborSampler(values, obs, "ct", "sub", cache_bytes=64 * 1024)
+    top10 = sampler.neighbors(("ct", "A"), [0, 1], 10)
+    assert sampler.stats["queries"] == 2
+    assert sampler.stats["cache_hits"] == 0
+    top5 = sampler.neighbors(("ct", "A"), [0, 1], 5)
+    assert sampler.stats["queries"] == 2
+    assert sampler.stats["cache_hits"] == 2
+    np.testing.assert_array_equal(top5[0], top10[0][:5])
+    np.testing.assert_array_equal(top5[1], top10[1][:5])
+
+    sampler2 = AllCellNeighborSampler(values, obs, "ct", "sub", cache_bytes=64 * 1024)
+    tasks = pd.DataFrame({
+        "cell_type": ["A", "A"],
+        "class_by": ["ct", "ct"],
+        "n_cell": [3, 7],
+    }, index=["s1", "s2"])
+    monkeypatch.setattr(np.random, "randint", lambda count: 5)
+    res = sampler2.sample(tasks)
+    assert sampler2.stats["queries"] == 1
+    assert len(res[0]) == 3
+    assert len(res[1]) == 7
+    assert set(res[0]).issubset(set(res[1]))

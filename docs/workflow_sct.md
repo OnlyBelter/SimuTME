@@ -45,9 +45,15 @@ max_cells_per_cell_type: "all"
 
 The all-cell path draws anchors uniformly, queries only the sampled anchors,
 and caches neighbor indices. Queries retain the existing float32 Euclidean
-metric and use bounded distance blocks. Parent subtype restrictions and auto
-subtype choices remain active. `"all"` currently requires `single_anchor`
-without patient constraints; unsupported combinations fail before loading.
+metric (using squared distances to skip unnecessary `sqrt` calls while keeping
+identical ranking) and run bounded distance blocks concurrently via
+`ThreadPoolExecutor` (up to 16 threads by default for pools with at least
+1,000 cells). Cached neighbor lists are keyed per anchor and reused across
+`n_base_values` via prefix slicing, and `sample()` coalesces requests per pool
+to query once at the maximum requested `n_cell`. Parent subtype restrictions
+and auto subtype choices remain active. `"all"` currently requires
+`single_anchor` without patient constraints; unsupported combinations fail
+before loading.
 
 QC and dataset restrictions still apply. `"balanced_quota"` intentionally
 downsamples earlier, so use `"none"` to retain eligible rows across datasets.

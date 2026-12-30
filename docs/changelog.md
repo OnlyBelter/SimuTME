@@ -4,6 +4,21 @@ This page records notable documentation, workflow, and implementation changes in
 `SimuTME`. Use it to track recent updates and to find the files and behaviors
 that changed on a given date.
 
+## December 30, 2026
+
+### v0.7.1 — Faster exact all-cell SCT neighbor sampling
+
+- Parallelized exact anchor-block distance queries in `AllCellNeighborSampler`
+  with `ThreadPoolExecutor` (`n_workers`, defaulting to `min(os.cpu_count() or 1, 16)`)
+  for pools with at least 1,000 cells, keeping cache updates, evictions, and
+  results deterministic.
+- Switched exact neighbor ranking to squared Euclidean distances
+  (`squared=True`) to skip unnecessary `sqrt` calls while preserving identical
+  nearest-neighbor order.
+- Reused cached neighbor lists across `n_base_values` by keying the LRU cache
+  on `(*key, anchor)` with prefix slicing, and coalesced `sample()` requests
+  per pool to query once at the maximum requested `n_cell`.
+
 ## December 26, 2026
 
 ### Mixed QC, gene audit, and artifact lifecycle

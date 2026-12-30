@@ -1,7 +1,9 @@
 """Bounded exact neighbor queries for uncapped SCT candidate pools."""
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import logging
+import os
 from time import perf_counter
 
 import numpy as np
@@ -36,7 +38,7 @@ class AllCellNeighborSampler:
     def __init__(self, expression, obs, parent_column, subtype_column,
                  selected_subtypes=None, working_memory_bytes=256 * 1024 ** 2,
                  cache_bytes=64 * 1024 ** 2, stratify_by_dataset="none",
-                 stratify_min_quota=None):
+                 stratify_min_quota=None, n_workers=None):
         if expression.shape[0] != len(obs) or not obs.index.is_unique:
             raise ValueError("Neighbor expression and unique observation rows must align.")
         if working_memory_bytes < 1 or cache_bytes < 0:
@@ -45,6 +47,12 @@ class AllCellNeighborSampler:
             raise ValueError(
                 f"Invalid stratify_by_dataset={stratify_by_dataset!r}; expected 'none' or 'balanced_quota'."
             )
+        if n_workers is None:
+            resolved_workers = min(os.cpu_count() or 1, 16)
+        else:
+            if isinstance(n_workers, bool) or not isinstance(n_workers, (int, np.integer)) or n_workers < 1:
+                raise ValueError("n_workers must be a positive integer or None.")
+            resolved_workers = int(n_workers)
         self.expression = expression
         self.obs = obs
         self.parent_column = parent_column
@@ -54,6 +62,7 @@ class AllCellNeighborSampler:
         self.cache_bytes = cache_bytes
         self.stratify_by_dataset = stratify_by_dataset
         self.stratify_min_quota = None if stratify_min_quota is None else int(stratify_min_quota)
+        self.n_workers = resolved_workers
         self.cache = OrderedDict()
         self.column_groups = {}
         self.cache_size = 0
@@ -133,6 +142,21 @@ class AllCellNeighborSampler:
             self.active_key = key
             self.stats["activation_seconds"] += perf_counter() - started
 
+    def _query_block(self, block, keep):
+        distances = euclidean_distances(
+            self.active_expression[block], self.active_expression,
+            Y_norm_squared=self.active_norms, squared=True,
+        ).astype(np.float32, copy=False)
+        distances[np.arange(len(block)), block] = 0.0
+        if not np.isfinite(distances).all():
+            raise ValueError("Neighbor distances contain non-finite values.")
+        block_results = []
+        for anchor, distance in zip(block, distances):
+            nearest = np.argpartition(distance, keep - 1)[:keep]
+            nearest = nearest[np.argsort(distance[nearest])].astype(np.int32)
+            block_results.append((int(anchor), nearest))
+        return block_results
+
     def neighbors(self, key, anchors, n_base):
         rows, _ = self.pool(*key)
         count = len(rows)
@@ -150,39 +174,43 @@ class AllCellNeighborSampler:
         result = {}
         missing = []
         for anchor in dict.fromkeys(anchors.tolist()):
-            cache_key = (*key, anchor, keep)
-            if cache_key in self.cache:
+            cache_key = (*key, anchor)
+            cached = self.cache.get(cache_key)
+            if cached is not None and len(cached) >= keep:
                 self.cache.move_to_end(cache_key)
-                result[anchor] = self.cache[cache_key]
+                result[anchor] = cached[:keep]
                 self.stats["cache_hits"] += 1
             else:
                 missing.append(anchor)
         if missing:
             self._activate(key)
         started = perf_counter()
-        for start in range(0, len(missing), block_size):
-            block = np.asarray(missing[start:start + block_size])
-            distances = euclidean_distances(
-                self.active_expression[block], self.active_expression,
-                Y_norm_squared=self.active_norms,
-            ).astype(np.float32, copy=False)
-            distances[np.arange(len(block)), block] = 0.0
-            if not np.isfinite(distances).all():
-                raise ValueError("Neighbor distances contain non-finite values.")
-            for anchor, distance in zip(block, distances):
-                nearest = np.argpartition(distance, keep - 1)[:keep]
-                nearest = nearest[np.argsort(distance[nearest])].astype(np.int32)
-                result[int(anchor)] = nearest
+        blocks = [
+            np.asarray(missing[start:start + block_size])
+            for start in range(0, len(missing), block_size)
+        ]
+        if len(blocks) > 1 and count >= 1000 and self.n_workers > 1:
+            with ThreadPoolExecutor(max_workers=min(self.n_workers, len(blocks))) as executor:
+                block_outputs = list(executor.map(lambda b: self._query_block(b, keep), blocks))
+        else:
+            block_outputs = [self._query_block(b, keep) for b in blocks]
+        for block_results in block_outputs:
+            for anchor, nearest in block_results:
+                result[anchor] = nearest
                 # Account for key/container overhead as well as the numeric row.
                 size = nearest.nbytes + 256
                 if size <= self.cache_bytes:
+                    cache_key = (*key, anchor)
+                    if cache_key in self.cache:
+                        old = self.cache.pop(cache_key)
+                        self.cache_size -= old.nbytes + 256
                     while self.cache and self.cache_size + size > self.cache_bytes:
                         _, old = self.cache.popitem(last=False)
                         self.cache_size -= old.nbytes + 256
                         self.stats["evictions"] += 1
-                    self.cache[(*key, int(anchor), keep)] = nearest
+                    self.cache[cache_key] = nearest
                     self.cache_size += size
-            self.stats["queries"] += len(block)
+            self.stats["queries"] += len(block_results)
         self.stats["query_seconds"] += perf_counter() - started
         return [result[int(anchor)] for anchor in anchors]
 
@@ -215,10 +243,11 @@ class AllCellNeighborSampler:
                 if task.n_cell == 1:
                     results[i] = (ids[anchor],)
                 else:
-                    queries.setdefault((key, task.n_cell), []).append((i, anchor))
-        for (key, keep), requests in queries.items():
+                    queries.setdefault(key, []).append((i, anchor, task.n_cell))
+        for key, requests in queries.items():
             _, ids = self.pool(*key)
-            nearest = self.neighbors(key, [anchor for _, anchor in requests], keep)
-            for (i, _), indices in zip(requests, nearest):
-                results[i] = tuple(sorted(ids[indices]))
+            max_keep = max(n_cell for _, _, n_cell in requests)
+            nearest = self.neighbors(key, [anchor for _, anchor, _ in requests], max_keep)
+            for (i, _, n_cell), indices in zip(requests, nearest):
+                results[i] = tuple(sorted(ids[indices[:n_cell]]))
         return results
