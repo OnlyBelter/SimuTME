@@ -155,6 +155,18 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
         )
         max_cells_per_cell_type = validate_cell_cap(
             max_cells_per_cell_type, sampling_method, neighbor_sampling_scheme, sep_by_patient)
+        stratify_mode = getattr(self, "stratify_by_dataset", "none")
+        if stratify_mode == "balanced_quota_subsampled" and (
+            sampling_method != "n_neighbors"
+            or max_cells_per_cell_type != "all"
+            or neighbor_sampling_scheme != "single_anchor"
+            or sep_by_patient
+        ):
+            raise ValueError(
+                'stratify_by_dataset: "balanced_quota_subsampled" requires '
+                'sampling_method="n_neighbors", max_cells_per_cell_type="all", '
+                'neighbor_sampling_scheme="single_anchor", and sep_by_patient=False.'
+            )
 
         if self.generated_bulk_gep_fp.exists():
             logger.info(f'Previous result exists: {self.generated_bulk_gep_fp}')
@@ -174,10 +186,15 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
             self.generated_bulk_gep_staging_fp.exists() or self.generated_bulk_gep_csv_fp.exists()
         ):
             raise ValueError("Unmarked partial SCT output cannot resume in all-cell mode; use a new name.")
+        default_min_quota = (
+            5 * int(max_n_base)
+            if stratify_mode == "balanced_quota_subsampled"
+            else int(max_n_base)
+        )
         effective_stratify_min_quota = (
             self.stratify_min_quota
             if getattr(self, "stratify_min_quota", None) is not None
-            else int(max_n_base)
+            else default_min_quota
         )
         self._active_stratify_min_quota = effective_stratify_min_quota
         self.sct_sampling_seed_metadata = None
@@ -211,6 +228,9 @@ class SingleCellTypeGEPGenerator(BulkGEPGenerator):
             }
             if self.stratify_by_dataset == "balanced_quota":
                 settings["stratify_mode"] = "per_sample"
+                settings["stratify_min_quota"] = effective_stratify_min_quota
+            elif self.stratify_by_dataset == "balanced_quota_subsampled":
+                settings["stratify_mode"] = "per_sample_subsampled"
                 settings["stratify_min_quota"] = effective_stratify_min_quota
             self.sct_sampling_seed_metadata = resolve_dataset_seed(
                 seed_path, sct_sampling_seed, settings,

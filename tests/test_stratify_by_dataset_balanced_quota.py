@@ -817,6 +817,7 @@ if __name__ == "__main__":
     cfg = _Cfg()
     check("resolve default none", _resolve_stratify_by_dataset({}, cfg) == "none")
     check("resolve override balanced", _resolve_stratify_by_dataset({"stratify_by_dataset": "balanced_quota"}, cfg) == "balanced_quota")
+    check("resolve override balanced_subsampled", _resolve_stratify_by_dataset({"stratify_by_dataset": "balanced_quota_subsampled"}, cfg) == "balanced_quota_subsampled")
     try:
         _resolve_stratify_by_dataset({"stratify_by_dataset": "bad"}, cfg); check("bad override raises", False)
     except ValueError: check("bad override raises", True)
@@ -828,3 +829,58 @@ if __name__ == "__main__":
         print(f"\nFAILED {len(failures)} tests: {failures}")
         sys.exit(1)
     print("\nALL DIRECT TESTS PASSED")
+
+
+def test_resolve_and_workflow_balanced_quota_subsampled(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import simutme.workflow.workflow_sct as workflow_sct
+
+    cfg = SimpleNamespace(
+        simu_bulk_dir=tmp_path,
+        sc_dataset_ids=["ds1", "ds2"],
+        cell_type2subtypes={"CT": ["CT"]},
+        output_types=["CT"],
+        sorted_bulk_imputation_seed=123,
+        merged_sc_dataset_file_path=tmp_path / "sc.h5ad",
+        stratify_by_dataset="none",
+        n_base=30,
+        n_base_seed=42,
+        run_sample_diversity_analysis=False,
+        _generated_sct_outputs={},
+    )
+    assert _resolve_stratify_by_dataset(
+        {"stratify_by_dataset": "balanced_quota_subsampled"}, cfg
+    ) == "balanced_quota_subsampled"
+
+    # Reject unsupported modes before constructing the generator.
+    for bad_params, pattern in [
+        ({"sampling_method_gep": "random", "max_cells_per_cell_type": "all"}, "balanced_quota_subsampled"),
+        ({"sampling_method_gep": "n_neighbors", "max_cells_per_cell_type": 5000}, "balanced_quota_subsampled"),
+        ({"sampling_method_gep": "n_neighbors", "max_cells_per_cell_type": "all", "neighbor_sampling_scheme": "two_half_anchor"}, "single_anchor"),
+    ]:
+        with pytest.raises(ValueError, match=pattern):
+            workflow_sct._run_sct_simulation(
+                "sct_bad", bad_params, cfg, 20, 2, tmp_path, "balanced_quota_subsampled"
+            )
+
+    # Verify workflow passes stratify_min_quota = 5 * max(n_base).
+    captured = {}
+
+    class _FakeGen:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+            self.generated_bulk_gep_fp = tmp_path / "out.h5ad"
+            self.generated_bulk_gep_fp.touch()
+
+    monkeypatch.setattr(workflow_sct._wf(), "SingleCellTypeGEPGenerator", _FakeGen)
+    workflow_sct._run_sct_simulation(
+        "sct_ok",
+        {"sampling_method_gep": "n_neighbors", "max_cells_per_cell_type": "all", "n_samples": 10},
+        cfg,
+        workflow_sct.ResolvedNBaseValues(values=(30, 50, 100), seed=42),
+        2,
+        tmp_path,
+        "balanced_quota_subsampled",
+    )
+    assert captured["stratify_by_dataset"] == "balanced_quota_subsampled"
+    assert captured["stratify_min_quota"] == 500

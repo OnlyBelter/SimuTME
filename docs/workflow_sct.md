@@ -55,11 +55,18 @@ and auto subtype choices remain active. `"all"` currently requires
 `single_anchor` without patient constraints; unsupported combinations fail
 before loading.
 
-QC and dataset restrictions still apply. `"balanced_quota"` intentionally
-downsamples earlier, so use `"none"` to retain eligible rows across datasets.
-All cells are eligible, but a finite generated dataset need not use every
-cell. Exact search across a larger pool can still take longer than capped
-search.
+QC and dataset restrictions still apply. `"balanced_quota"` retains all
+eligible cells and applies per-sample balanced dataset weights when selecting
+the anchor (searching neighbors across the full pool).
+`"balanced_quota_subsampled"` also retains all eligible cells, but for each
+sample draws a balanced subsampled pool `P` with up to
+`K = max(min_ds, 5 * max(n_base))` cells per dataset, picks the anchor from
+`P`, and searches for its `n_base` nearest neighbors strictly within `P` to
+encourage cross-patient/cross-dataset mixing and speed up large pools
+(requires `sampling_method_gep: "n_neighbors"`, `max_cells_per_cell_type: "all"`,
+and `neighbor_sampling_scheme: "single_anchor"`). All cells are eligible, but a
+finite generated dataset need not use every cell. Exact search across a larger
+pool can still take longer than capped search.
 
 Use a new dataset name when changing from capped to all-cell generation.
 Completed outputs are reused, and a sampling-mode marker prevents mixing

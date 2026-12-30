@@ -601,7 +601,15 @@ For SCT datasets:
   multi-threaded exact sampled-anchor queries (with squared Euclidean ranking
   and cross-`n_base` cache reuse) for `n_neighbors` with `single_anchor` and
   no patient constraints. Other neighbor schemes reject `"all"` before loading.
-  Existing QC, dataset selection, and balanced-quota downsampling still apply.
+  Existing QC and dataset selection still apply.
+- `stratify_by_dataset` accepts `"none"` (default), `"balanced_quota"`, or
+  `"balanced_quota_subsampled"`. `"balanced_quota"` retains all eligible cells
+  and weights anchor selection per sample across datasets while searching
+  neighbors in the full pool. `"balanced_quota_subsampled"` draws a per-sample
+  balanced pool `P` with up to `K = max(min_ds, 5 * max(n_base))` cells per
+  dataset for both anchor selection and exact nearest-neighbor search inside
+  `P` (requires `sampling_method_gep: "n_neighbors"`,
+  `max_cells_per_cell_type: "all"`, and `neighbor_sampling_scheme: "single_anchor"`).
 - `sampling_method_gep` is required and must be set explicitly to `random` or `n_neighbors`
 
 ### Mixed-only fields

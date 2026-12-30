@@ -615,7 +615,7 @@ class SimuConfig:
     keep_intermediates: bool = False
     sample_diversity_distance_metric: Literal["cosine", "l2"] = "cosine"
     sample_diversity_min_samples_per_cell_type: int = 5
-    stratify_by_dataset: Literal["none", "balanced_quota"] = "none"
+    stratify_by_dataset: Literal["none", "balanced_quota", "balanced_quota_subsampled"] = "none"
     mixed_sct_loading_mode: Literal["auto", "eager", "lazy"] = "auto"
     mixed_sct_auto_eager_max_gb: float = 4.0
     mixed_candidate_workers: int = 0
@@ -1391,7 +1391,7 @@ def _resolve_stratify_by_dataset(
     params: Dict[str, Any],
     config: SimuConfig,
 ) -> str:
-    allowed = {"none", "balanced_quota"}
+    allowed = {"none", "balanced_quota", "balanced_quota_subsampled"}
     override = params.get("stratify_by_dataset", None)
     if override is not None:
         value = str(override).strip()

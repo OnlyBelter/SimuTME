@@ -176,13 +176,26 @@ def _run_sct_simulation(
         params.get("max_cells_per_cell_type", 15000),
         sampling_method_gep, neighbor_sampling_scheme,
     )
+    if resolved_stratify == "balanced_quota_subsampled" and (
+        sampling_method_gep != "n_neighbors"
+        or max_cells_per_cell_type != "all"
+        or neighbor_sampling_scheme != "single_anchor"
+    ):
+        raise ValueError(
+            'stratify_by_dataset: "balanced_quota_subsampled" requires '
+            'sampling_method_gep="n_neighbors", max_cells_per_cell_type="all", '
+            'and neighbor_sampling_scheme="single_anchor".'
+        )
     logging.info(f"   > neighbor_sampling_scheme: {neighbor_sampling_scheme}")
 
     sc_dataset_dir = simu_bulk_dir / (
         f'generated_sct_dataset_{n_sc_datasets}ds_{_n_base_output_tag(n_base)}_all_subtypes'
     )
+    base_max = max(n_base.values) if isinstance(n_base, ResolvedNBaseValues) else int(n_base)
     stratify_min_quota = (
-        max(n_base.values) if isinstance(n_base, ResolvedNBaseValues) else int(n_base)
+        5 * base_max
+        if resolved_stratify == "balanced_quota_subsampled"
+        else base_max
     )
     sct_generator = _wf().SingleCellTypeGEPGenerator(
         simu_bulk_dir=sc_dataset_dir,

@@ -318,7 +318,7 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         mixed_sct_loading_mode: str = "auto",
         mixed_sct_auto_eager_max_gb: float = 4.0,
     ):
-        allowed_stratify = {"none", "balanced_quota"}
+        allowed_stratify = {"none", "balanced_quota", "balanced_quota_subsampled"}
         if stratify_by_dataset not in allowed_stratify:
             raise ValueError(
                 f"Invalid stratify_by_dataset={stratify_by_dataset!r}; expected one of {sorted(allowed_stratify)}"
@@ -1726,41 +1726,68 @@ Generate simulated bulk gene expression profiles (GEPs) by aggregating single-ce
         self.merged_sc_dataset = self.merged_sc_dataset[self.merged_sc_dataset_obs.index, :]
 
         # Keep all eligible cells in the candidate pool; when
-        # stratify_by_dataset == "balanced_quota", balanced dataset weights are
-        # applied dynamically per sample for every target type in output_types
-        # (including configured subtypes) so every draw can reach all cells.
+        # stratify_by_dataset is "balanced_quota" or "balanced_quota_subsampled",
+        # balanced dataset quotas are applied dynamically per sample for every
+        # target type in output_types (including configured subtypes) so every
+        # draw can reach all cells.
         if (
-            self.stratify_by_dataset == "balanced_quota"
+            self.stratify_by_dataset in {"balanced_quota", "balanced_quota_subsampled"}
             and "dataset_id" in self.merged_sc_dataset_obs.columns
         ):
-            logger.info(
-                "stratify_by_dataset='balanced_quota': retaining all %d eligible cells across %d "
-                "output_types and applying per-sample balanced-quota weighting (floor=%s).",
-                len(self.merged_sc_dataset_obs),
-                len(output_types),
-                self.stratify_min_quota,
-            )
+            if self.stratify_by_dataset == "balanced_quota_subsampled":
+                logger.info(
+                    "stratify_by_dataset='balanced_quota_subsampled': retaining all %d eligible "
+                    "cells across %d output_types and drawing a per-sample balanced pool P "
+                    "(floor=%s) for anchor selection and neighbor search.",
+                    len(self.merged_sc_dataset_obs),
+                    len(output_types),
+                    self.stratify_min_quota,
+                )
+            else:
+                logger.info(
+                    "stratify_by_dataset='balanced_quota': retaining all %d eligible cells across %d "
+                    "output_types and applying per-sample balanced-quota weighting (floor=%s).",
+                    len(self.merged_sc_dataset_obs),
+                    len(output_types),
+                    self.stratify_min_quota,
+                )
             for target_type, ct_df in self.merged_sc_dataset_obs.groupby(
                 "output_types", sort=False, observed=True
             ):
                 ds_counts = ct_df.groupby("dataset_id", sort=False, observed=True).size()
                 if ds_counts.empty:
                     continue
+                counts_arr = ds_counts.to_numpy(dtype=np.int64)
                 quota, ds_probs = balanced_quota_dataset_probs(
-                    ds_counts.to_numpy(dtype=np.int64),
+                    counts_arr,
                     min_quota=self.stratify_min_quota,
                 )
-                logger.info(
-                    "Balanced-quota pool [%s]: %d cells across %d datasets "
-                    "(min_ds=%d, K=%d, floor=%s, max_ds_prob=%.1f%%)",
-                    target_type,
-                    len(ct_df),
-                    len(ds_counts),
-                    int(ds_counts.min()),
-                    quota,
-                    self.stratify_min_quota,
-                    float(ds_probs.max()) * 100.0,
-                )
+                if self.stratify_by_dataset == "balanced_quota_subsampled":
+                    subsampled_size = int(np.minimum(counts_arr, quota).sum())
+                    logger.info(
+                        "Balanced-quota subsampled pool [%s]: %d cells across %d datasets "
+                        "(min_ds=%d, K=%d, floor=%s, |P|=%d, max_ds_prob=%.1f%%)",
+                        target_type,
+                        len(ct_df),
+                        len(ds_counts),
+                        int(ds_counts.min()),
+                        quota,
+                        self.stratify_min_quota,
+                        subsampled_size,
+                        float(ds_probs.max()) * 100.0,
+                    )
+                else:
+                    logger.info(
+                        "Balanced-quota pool [%s]: %d cells across %d datasets "
+                        "(min_ds=%d, K=%d, floor=%s, max_ds_prob=%.1f%%)",
+                        target_type,
+                        len(ct_df),
+                        len(ds_counts),
+                        int(ds_counts.min()),
+                        quota,
+                        self.stratify_min_quota,
+                        float(ds_probs.max()) * 100.0,
+                    )
 
     def _check_intermediate_generated_gep(self):
         check_intermediate_generated_gep(self)

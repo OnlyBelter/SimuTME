@@ -19,6 +19,15 @@ that changed on a given date.
   on `(*key, anchor)` with prefix slicing, and coalesced `sample()` requests
   per pool to query once at the maximum requested `n_cell`.
 
+### v0.7.2 — Add balanced subsampled SCT sampling
+
+- Added `stratify_by_dataset: "balanced_quota_subsampled"`, which draws a
+  per-sample balanced subsampled pool `P` with up to
+  `K = max(min_ds, 5 * max(n_base))` cells per dataset for both anchor
+  selection and exact nearest-neighbor search inside `P` (requires
+  `sampling_method_gep: "n_neighbors"`, `max_cells_per_cell_type: "all"`, and
+  `neighbor_sampling_scheme: "single_anchor"`).
+
 ## December 26, 2026
 
 ### Mixed QC, gene audit, and artifact lifecycle

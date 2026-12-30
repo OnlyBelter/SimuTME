@@ -43,9 +43,10 @@ class AllCellNeighborSampler:
             raise ValueError("Neighbor expression and unique observation rows must align.")
         if working_memory_bytes < 1 or cache_bytes < 0:
             raise ValueError("Working memory must be positive and cache memory nonnegative.")
-        if stratify_by_dataset not in {"none", "balanced_quota"}:
+        if stratify_by_dataset not in {"none", "balanced_quota", "balanced_quota_subsampled"}:
             raise ValueError(
-                f"Invalid stratify_by_dataset={stratify_by_dataset!r}; expected 'none' or 'balanced_quota'."
+                f"Invalid stratify_by_dataset={stratify_by_dataset!r}; "
+                "expected 'none', 'balanced_quota', or 'balanced_quota_subsampled'."
             )
         if n_workers is None:
             resolved_workers = min(os.cpu_count() or 1, 16)
@@ -68,6 +69,7 @@ class AllCellNeighborSampler:
         self.cache_size = 0
         self.pools = {}
         self.dataset_pools = {}
+        self.dataset_quotas = {}
         self.active_key = None
         self.active_expression = self.active_norms = None
         self.stats = dict(queries=0, cache_hits=0, evictions=0, query_seconds=0.0,
@@ -90,7 +92,7 @@ class AllCellNeighborSampler:
             self.pools[key] = (rows, self.obs.index.to_numpy()[rows])
             self.dataset_pools[key] = None
             if (
-                self.stratify_by_dataset == "balanced_quota"
+                self.stratify_by_dataset in {"balanced_quota", "balanced_quota_subsampled"}
                 and len(rows) > 0
                 and "dataset_id" in self.obs.columns
             ):
@@ -107,12 +109,23 @@ class AllCellNeighborSampler:
                         ds_counts, min_quota=self.stratify_min_quota
                     )
                     self.dataset_pools[key] = (ds_positions, ds_probs)
-                    logger.info(
-                        "All-cell balanced-quota %s: %d datasets, K=%d (min_ds=%d, floor=%s), "
-                        "sampling dynamically from all %d eligible cells.",
-                        label, len(ordered_ds), quota, int(ds_counts.min()),
-                        self.stratify_min_quota, len(rows),
-                    )
+                    self.dataset_quotas[key] = int(quota)
+                    if self.stratify_by_dataset == "balanced_quota_subsampled":
+                        subsampled_size = int(np.minimum(ds_counts, quota).sum())
+                        logger.info(
+                            "All-cell balanced-quota subsampled %s: %d datasets, K=%d "
+                            "(min_ds=%d, floor=%s, |P|=%d), drawing per-sample pool P "
+                            "from all %d eligible cells.",
+                            label, len(ordered_ds), quota, int(ds_counts.min()),
+                            self.stratify_min_quota, subsampled_size, len(rows),
+                        )
+                    else:
+                        logger.info(
+                            "All-cell balanced-quota %s: %d datasets, K=%d (min_ds=%d, floor=%s), "
+                            "sampling dynamically from all %d eligible cells.",
+                            label, len(ordered_ds), quota, int(ds_counts.min()),
+                            self.stratify_min_quota, len(rows),
+                        )
             self.stats["pool_seconds"] += perf_counter() - started
             logger.info("All-cell neighbor pool %s: %d eligible cells (no cap).", label, len(rows))
         return self.pools[key]
@@ -214,9 +227,26 @@ class AllCellNeighborSampler:
         self.stats["query_seconds"] += perf_counter() - started
         return [result[int(anchor)] for anchor in anchors]
 
+    def _query_subsampled(self, pool_indices, anchor_pos, anchor, keep):
+        if keep >= len(pool_indices):
+            return pool_indices.astype(np.int64, copy=False)
+        distances = euclidean_distances(
+            self.active_expression[anchor:anchor + 1],
+            self.active_expression[pool_indices],
+            Y_norm_squared=self.active_norms[pool_indices],
+            squared=True,
+        ).astype(np.float32, copy=False)[0]
+        distances[anchor_pos] = 0.0
+        if not np.isfinite(distances).all():
+            raise ValueError("Neighbor distances contain non-finite values.")
+        nearest = np.argpartition(distances, keep - 1)[:keep]
+        nearest = nearest[np.argsort(distances[nearest])]
+        return pool_indices[nearest].astype(np.int64, copy=False)
+
     def sample(self, tasks, minimum_n_base=1, task_seeds=None):
         results = [None] * len(tasks)
         queries = {}
+        subsampled_queries = {}
         for i, task in enumerate(tasks.itertuples(index=False)):
             if task.n_cell == 0:
                 results[i] = ()
@@ -233,7 +263,29 @@ class AllCellNeighborSampler:
                     else np.random.RandomState(task_seeds[str(tasks.index[i])])
                 )
                 ds_info = self.dataset_pools.get(key)
-                if ds_info is not None:
+                if self.stratify_by_dataset == "balanced_quota_subsampled" and ds_info is not None:
+                    ds_positions, _ = ds_info
+                    if self.stratify_min_quota is not None:
+                        quota = self.dataset_quotas[key]
+                    else:
+                        quota = max(min(len(p) for p in ds_positions), 5 * int(task.n_cell))
+                    if any(len(p) > quota for p in ds_positions):
+                        pool_indices = np.concatenate([
+                            p if len(p) <= quota
+                            else p[random.choice(len(p), size=quota, replace=False)]
+                            for p in ds_positions
+                        ])
+                        anchor_pos = int(random.randint(len(pool_indices)))
+                        anchor = int(pool_indices[anchor_pos])
+                        if task.n_cell == 1:
+                            results[i] = (ids[anchor],)
+                        else:
+                            subsampled_queries.setdefault(key, []).append(
+                                (i, pool_indices, anchor_pos, anchor, task.n_cell)
+                            )
+                        continue
+                    anchor = int(random.randint(len(ids)))
+                elif ds_info is not None:
                     ds_positions, ds_probs = ds_info
                     ds_idx = int(random.choice(len(ds_positions), p=ds_probs))
                     positions = ds_positions[ds_idx]
@@ -250,4 +302,26 @@ class AllCellNeighborSampler:
             nearest = self.neighbors(key, [anchor for _, anchor, _ in requests], max_keep)
             for (i, _, n_cell), indices in zip(requests, nearest):
                 results[i] = tuple(sorted(ids[indices[:n_cell]]))
+        for key, requests in subsampled_queries.items():
+            _, ids = self.pool(*key)
+            self._activate(key)
+            max_pool_len = max(len(req[1]) for req in requests)
+            if self.working_memory_bytes < max_pool_len * 32:
+                raise ValueError("One subsampled neighbor distance row exceeds the working-memory budget.")
+            started = perf_counter()
+            if len(requests) > 1 and self.n_workers > 1:
+                with ThreadPoolExecutor(max_workers=min(self.n_workers, len(requests))) as executor:
+                    outputs = list(executor.map(
+                        lambda req: self._query_subsampled(req[1], req[2], req[3], req[4]),
+                        requests,
+                    ))
+            else:
+                outputs = [
+                    self._query_subsampled(req[1], req[2], req[3], req[4])
+                    for req in requests
+                ]
+            self.stats["queries"] += len(requests)
+            self.stats["query_seconds"] += perf_counter() - started
+            for (i, _, _, _, _), neighbor_indices in zip(requests, outputs):
+                results[i] = tuple(sorted(ids[neighbor_indices]))
         return results
